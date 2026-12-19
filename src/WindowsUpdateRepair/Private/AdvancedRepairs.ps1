@@ -47,6 +47,30 @@ function Format-UFDamage {
 function Repair-UFManifestRepair {
     [CmdletBinding()]
     param([hashtable] $Context)
+    try {
+        Invoke-UFManifestRepairCore -Context $Context
+    } finally {
+        # Downloaded and unpacked updates run to several GB; they are not needed once the repair is over.
+        if (-not $script:UFDryRun -and $script:UFState.RunDir) { Remove-UFWorkFolder -Path (Join-Path $script:UFState.RunDir 'sources') }
+    }
+}
+
+function Remove-UFWorkFolder {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $bytes = (Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+    try {
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+        Write-UFLog -Level Info -Message ("Removed {0:N1} GB of temporary repair files." -f ($bytes / 1GB))
+    } catch {
+        Write-UFLog -Level Warn -Message ("Could not remove all temporary repair files in {0}: {1}" -f $Path, $_.Exception.Message)
+    }
+}
+
+function Invoke-UFManifestRepairCore {
+    [CmdletBinding()]
+    param([hashtable] $Context)
     if ($script:UFDryRun) {
         foreach ($m in @(
                 'scan the component store (DISM /ScanHealth) and list every corrupt or missing manifest, payload and package'

@@ -100,7 +100,7 @@ Repairs come in three levels. `-Level Standard` is the default; Deep repairs onl
 - **Undo.** Every reversible change (renamed folders, moved files, service start modes and permissions, registry exports, proxy) is written to an undo manifest *before* the next step runs, so even an interrupted run can be undone. `-Undo -ListRuns` lists runs.
 - **Restore point.** A system restore point is made before Standard or Deep repairs where Windows allows it (`-NoRestorePoint` to skip).
 - **Before and after.** After repairs the tool diagnoses again and reports the verdict before and after.
-- **Only Microsoft-signed downloads.** Updates from the Microsoft Update Catalog and SetupDiag are used only if their Authenticode signature is valid and from Microsoft. `-NoDownload` turns downloading off.
+- **Only Microsoft-signed downloads.** Updates from the Microsoft Update Catalog and SetupDiag are used only if their Authenticode signature is valid and from Microsoft. `-NoDownload` turns downloading off. A download is refused if the drive lacks room to unpack it (a December 2026 Server 2025 update was 2.4 GB and unpacked to 6.8 GB), and the files are deleted when the repair ends.
 - **No surprises.** It never restarts the computer, never runs `/ResetBase`, never deletes your backups, and never sends anything about your machine anywhere.
 
 Each run lives in `C:\ProgramData\WindowsUpdateRepair\runs\<run id>\` with the log, undo manifest, backups and an HTML and JSON report.
