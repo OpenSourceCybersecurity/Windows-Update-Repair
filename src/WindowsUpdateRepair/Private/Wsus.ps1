@@ -34,7 +34,8 @@ function Get-UFWsusBypassFile {
 
 function Set-UFPolicyDword {
     [CmdletBinding(SupportsShouldProcess)]
-    param([Parameter(Mandatory)] [string] $Key, [Parameter(Mandatory)] [string] $Name, [AllowNull()] $Value)
+    # Key is '' for a value in the WindowsUpdate policy key itself, so it must not be mandatory (that refuses '').
+    param([AllowEmptyString()] [string] $Key = '', [Parameter(Mandatory)] [string] $Name, [AllowNull()] $Value)
     $path = if ($Key) { Join-Path $script:UFWuPolicyPath $Key } else { $script:UFWuPolicyPath }
     if (-not $PSCmdlet.ShouldProcess("$path\$Name", 'Set')) { return }
     if ($null -eq $Value) {

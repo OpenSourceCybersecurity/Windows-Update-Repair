@@ -699,6 +699,15 @@ Describe 'WSUS bypass' {
         $p = @(Get-UFWsusBypassPlan -Policy ([pscustomobject]@{ UseWUServer = 1; WUServer = 'http://wsus:8530'; DoNotConnectToWU = 1 }))
         @($p.Name) | Should -Be @('UseWUServer', 'DoNotConnectToWindowsUpdateInternetLocations')
     }
+    It 'accepts the policy key itself (an empty sub key) for DoNotConnectToWindowsUpdateInternetLocations' {
+        # The CI machines failed here: a mandatory [string] refused '' and the bypass could not lift or restore it.
+        foreach ($v in @(Get-UFWsusBypassPlan -Policy ([pscustomobject]@{ UseWUServer = 1; DoNotConnectToWU = 1 }))) {
+            if ($v.Key) { continue }
+            { Set-UFPolicyDword -Key $v.Key -Name $v.Name -Value $v.Bypass -WhatIf } | Should -Not -Throw
+        }
+        $restored = '{"Values":[{"Key":"","Name":"DoNotConnectToWindowsUpdateInternetLocations","Current":1,"Bypass":0}]}' | ConvertFrom-Json
+        { Set-UFPolicyDword -Key ([string] $restored.Values[0].Key) -Name $restored.Values[0].Name -Value $restored.Values[0].Current -WhatIf } | Should -Not -Throw
+    }
     It 'switches WSUS back when the action fails, and bypasses only once when nested' {
         $fake = @{ Enabled = 0; Restored = 0; ActiveInside = $null }
         # No param block: the stubs take -Confirm:$false and -State into $args.
