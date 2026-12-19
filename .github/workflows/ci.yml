@@ -90,6 +90,8 @@ jobs:
           Write-Host ("Title: {0}" -f $r.Title)
           $r.Urls | ForEach-Object { Write-Host ("File:  {0}" -f $_) }
           if (-not ($r.Urls | Where-Object { $_ -match '\.(msu|cab)$' })) { throw 'The catalog gave no update package URL' }
+      - name: Unpack this machine's update from the catalog as a repair source
+        run: ./tests/ci/Test-CatalogSource.ps1 -WorkDir "$env:RUNNER_TEMP\catalog-source"
       - name: Dry run of every repair
         run: |
           ./WindowsUpdateRepair.ps1 -Fix -All -Level Deep -DryRun -Yes -IgnorePendingReboot -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/dryrun"
@@ -186,35 +188,8 @@ jobs:
           if ($out -notmatch 'No component store corruption detected') { throw 'The component store is still damaged' }
       - name: Catalog repair source for the broken component
         # DISM usually fixes a broken manifest from Windows' local update cache, so the step above may not need the
-        # catalog. This exercises that path for real: download the update that shipped the component (Microsoft
-        # signature checked), unpack it (24H2+ .msu files are WIM archives), check the clean manifest is in it,
-        # and have DISM repair using only that source.
-        run: |
-          Import-Module ./src/WindowsUpdateRepair/WindowsUpdateRepair.psd1 -Force
-          $broken = (Get-Content "$env:RUNNER_TEMP/broken.txt" -Raw).Trim()
-          $work = Join-Path $env:RUNNER_TEMP 'catalog-source'
-          $t0 = Get-Date
-          $src = & (Get-Module WindowsUpdateRepair) {
-              param($broken, $work)
-              $v = Get-UFIdentityVersion -Identity $broken
-              $damage = [pscustomobject]@{ Kind = 'ManifestCorrupt'; Identity = $broken; Build = $v.Build; Ubr = $v.Ubr; Kb = $null; Arch = $v.Arch; Fixed = $false }
-              Get-UFRepairSources -Damage @($damage) -WorkDir $work
-          } $broken $work
-          $src.Notes | ForEach-Object { Write-Host "Note: $_" }
-          Write-Host ("Took {0:N1} min" -f ((Get-Date) - $t0).TotalMinutes)
-          Get-ChildItem $work -File -Recurse -Include *.msu | ForEach-Object { Write-Host ("Downloaded {0} ({1:N2} GB)" -f $_.Name, ($_.Length / 1GB)) }
-          $size = (Get-ChildItem $work -File -Recurse | Measure-Object Length -Sum).Sum
-          Write-Host ("Work folder: {0:N2} GB" -f ($size / 1GB))
-          $src.DismSources | ForEach-Object { Write-Host "Source: $_" }
-          $src.Packages | ForEach-Object { Write-Host ("Package: {0} {1}" -f $_.Kb, $_.Path) }
-          if (-not $src.DismSources) { throw 'No repair source came back from the catalog' }
-          if (-not $src.Packages) { throw 'No update package was selected for reinstalling' }
-          $hit = $src.DismSources | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter "$broken.manifest" -File -ErrorAction SilentlyContinue } | Select-Object -First 1
-          if (-not $hit) { throw "The unpacked update has no $broken.manifest" }
-          Write-Host "Clean manifest found at $($hit.FullName)"
-          $dismArgs = @('/Online', '/English', '/Cleanup-Image', '/RestoreHealth') + @($src.DismSources | ForEach-Object { "/Source:$_" }) + '/LimitAccess'
-          & dism.exe @dismArgs
-          if ($LASTEXITCODE -ne 0) { throw "DISM /RestoreHealth with the catalog source returned $LASTEXITCODE" }
+        # catalog. This exercises that path for real and has DISM repair using only the downloaded update.
+        run: ./tests/ci/Test-CatalogSource.ps1 -Component (Get-Content "$env:RUNNER_TEMP/broken.txt" -Raw).Trim() -WorkDir "$env:RUNNER_TEMP\catalog-source" -RunDism
       - name: Remove the test policy
         if: always()
         run: Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Servicing' -Name UseWindowsUpdate -ErrorAction SilentlyContinue

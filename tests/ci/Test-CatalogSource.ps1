@@ -1,0 +1,60 @@
+# CI check (Windows only): get the cumulative update that shipped a component from the Microsoft Update Catalog,
+# unpack it the way ManifestRepair does, and check the component's clean manifest is in a folder DISM will be given.
+# With -RunDism, also run DISM /RestoreHealth using only those sources.
+param(
+    [string] $Component,
+    [Parameter(Mandatory)] [string] $WorkDir,
+    [switch] $RunDism
+)
+$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot '../../src/WindowsUpdateRepair/WindowsUpdateRepair.psd1') -Force
+
+if (-not $Component) {
+    $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $ver = '10.0.{0}.{1}' -f $cv.CurrentBuildNumber, $cv.UBR
+    $Component = (Get-ChildItem "$env:windir\WinSxS\Manifests" -Filter "amd64_microsoft-windows-*_$($ver)_*.manifest" | Sort-Object Length | Select-Object -First 1).BaseName
+    if (-not $Component) { throw "No component manifest at $ver" }
+}
+Write-Host "Component: $Component"
+
+$t0 = Get-Date
+$src = & (Get-Module WindowsUpdateRepair) {
+    param($Component, $WorkDir)
+    $v = Get-UFIdentityVersion -Identity $Component
+    $damage = [pscustomobject]@{ Kind = 'ManifestCorrupt'; Identity = $Component; Build = $v.Build; Ubr = $v.Ubr; Kb = $null; Arch = $v.Arch; Fixed = $false }
+    Get-UFRepairSources -Damage @($damage) -WorkDir $WorkDir
+} $Component $WorkDir
+Write-Host ("Took {0:N1} min" -f ((Get-Date) - $t0).TotalMinutes)
+$src.Notes | ForEach-Object { Write-Host "Note: $_" }
+Get-ChildItem -LiteralPath $WorkDir -File -Recurse | Where-Object Extension -EQ '.msu' | ForEach-Object { Write-Host ("Downloaded {0} ({1:N2} GB)" -f $_.Name, ($_.Length / 1GB)) }
+
+# What the unpacked update looks like, so a format change is easy to see in the log.
+$files = @(Get-ChildItem -LiteralPath $WorkDir -File -Recurse)
+Write-Host ("Work folder: {0} files, {1:N2} GB" -f $files.Count, (($files | Measure-Object Length -Sum).Sum / 1GB))
+$files | Group-Object Extension | Sort-Object Count -Descending | Select-Object -First 12 | ForEach-Object {
+    Write-Host ("  {0,-12} {1,7} files" -f $(if ($_.Name) { $_.Name } else { '(none)' }), $_.Count)
+}
+$files | Where-Object { $_.Extension -in '.cab', '.wim', '.psf', '.msu', '.xml', '.mum' } | Select-Object -First 25 | ForEach-Object {
+    Write-Host ("  {0} ({1:N0} KB)" -f $_.FullName.Substring($WorkDir.Length), ($_.Length / 1KB))
+}
+$src.DismSources | ForEach-Object { Write-Host "Source: $_" }
+$src.Packages | ForEach-Object { Write-Host ("Package: {0} {1}" -f $_.Kb, $_.Path) }
+
+if (-not $src.DismSources) { throw 'No repair source came back from the catalog' }
+if (-not $src.Packages) { throw 'No update package was selected for reinstalling' }
+$hit = $files | Where-Object { $_.Name -eq "$Component.manifest" } | Select-Object -First 1
+if (-not $hit) {
+    $stem = ($Component -split '_')[1]
+    $near = @($files | Where-Object { $_.Name -like "*$stem*" } | Select-Object -First 10)
+    $near | ForEach-Object { Write-Host "  similar: $($_.FullName)" }
+    throw "The unpacked update has no $Component.manifest"
+}
+Write-Host "Clean manifest: $($hit.FullName)"
+if ($src.DismSources -notcontains $hit.DirectoryName) { throw "The folder with the manifest is not among the DISM sources: $($hit.DirectoryName)" }
+
+if ($RunDism) {
+    $dismArgs = @('/Online', '/English', '/Cleanup-Image', '/RestoreHealth') + @($src.DismSources | ForEach-Object { "/Source:$_" }) + '/LimitAccess'
+    & dism.exe @dismArgs
+    if ($LASTEXITCODE -ne 0) { throw "DISM /RestoreHealth with the catalog source returned $LASTEXITCODE" }
+}
+Write-Host 'Catalog repair source OK'

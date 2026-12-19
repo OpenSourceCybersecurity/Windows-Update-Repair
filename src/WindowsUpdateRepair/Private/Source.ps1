@@ -271,46 +271,70 @@ function Test-UFWimFile {
     } catch { return $false } finally { if ($fs) { $fs.Dispose() } }
 }
 
+function Expand-UFWim {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Path, [Parameter(Mandatory)] [string] $Destination)
+    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    $wim = $Path
+    $temp = $null
+    if ([IO.Path]::GetExtension($Path) -ne '.wim') {
+        # DISM will not open a WIM named .msu, so give it a .wim name (a hard link when possible, to save space).
+        $temp = Join-Path (Split-Path -Parent $Destination) (([IO.Path]::GetFileNameWithoutExtension($Path)) + '.wim')
+        if (-not (Test-Path -LiteralPath $temp)) {
+            try { New-Item -ItemType HardLink -Path $temp -Target $Path -ErrorAction Stop | Out-Null } catch { Copy-Item -LiteralPath $Path -Destination $temp -Force }
+        }
+        $wim = $temp
+    }
+    $r = Invoke-UFNative -FilePath 'dism.exe' -ArgumentList @('/Apply-Image', "/ImageFile:$wim", '/Index:1', "/ApplyDir:$Destination", '/English') -TimeoutSec 3600
+    if ($temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+    if ($r.ExitCode -ne 0) { throw ("Could not unpack {0} (DISM {1})." -f (Split-Path -Leaf $Path), $r.ExitHex) }
+}
+
 function Expand-UFPackage {
     <#
     .SYNOPSIS
-    Expands an .msu or .cab (or a WIM-format .msu), and every nested .cab, into folders DISM can use as repair
-    sources. Returns the folders that hold component manifests or package metadata.
+    Unpacks an .msu or .cab, including WIM-format packages (24H2 and later) and every nested .cab or .wim, into
+    folders DISM can use as repair sources. Returns the folders that hold component manifests or package metadata.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)] [string] $Path, [Parameter(Mandatory)] [string] $Destination)
     New-Item -ItemType Directory -Path $Destination -Force | Out-Null
     if (Test-UFWimFile -Path $Path) {
-        # DISM will not open a WIM named .msu, so give it a .wim name (a hard link when possible, to save space).
-        $wim = Join-Path (Split-Path -Parent $Destination) (([IO.Path]::GetFileNameWithoutExtension($Path)) + '.wim')
-        if (-not (Test-Path -LiteralPath $wim)) {
-            try { New-Item -ItemType HardLink -Path $wim -Target $Path -ErrorAction Stop | Out-Null } catch { Copy-Item -LiteralPath $Path -Destination $wim -Force }
-        }
-        $r = Invoke-UFNative -FilePath 'dism.exe' -ArgumentList @('/Apply-Image', "/ImageFile:$wim", '/Index:1', "/ApplyDir:$Destination", '/English') -TimeoutSec 3600
-        Remove-Item -LiteralPath $wim -Force -ErrorAction SilentlyContinue
-        if ($r.ExitCode -ne 0) { throw ("Could not unpack {0} (DISM {1})." -f (Split-Path -Leaf $Path), $r.ExitHex) }
+        Expand-UFWim -Path $Path -Destination $Destination
     } else {
         $r = Invoke-UFNative -FilePath 'expand.exe' -ArgumentList @('-F:*', $Path, $Destination) -TimeoutSec 3600
         if ($r.ExitCode -ne 0) { throw ("expand {0} failed: {1}" -f (Split-Path -Leaf $Path), $r.Output.Trim()) }
     }
+    # Nested containers: the update itself may be a .cab or a .wim inside the .msu, and cabs can nest.
+    # The servicing stack, setup and scan cabs are not repair sources.
+    $skip = '(?i)^wsusscan\.cab$|^SSU-|^DesktopDeployment|AggregatedMetadata'
     $done = @{}
     for ($pass = 0; $pass -lt 4; $pass++) {
-        $cabs = @(Get-ChildItem -LiteralPath $Destination -Filter '*.cab' -File -Recurse -ErrorAction SilentlyContinue |
-                Where-Object { -not $done.ContainsKey($_.FullName) -and $_.Name -notmatch '(?i)^wsusscan\.cab$|^SSU-|^DesktopDeployment|AggregatedMetadata' })
-        if (-not $cabs) { break }
-        foreach ($c in $cabs) {
+        $inner = @(Get-ChildItem -LiteralPath $Destination -File -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.Extension -in '.cab', '.wim' -and -not $done.ContainsKey($_.FullName) -and $_.Name -notmatch $skip })
+        if (-not $inner) { break }
+        foreach ($c in $inner) {
             $done[$c.FullName] = $true
             $sub = Join-Path $c.DirectoryName ([IO.Path]::GetFileNameWithoutExtension($c.Name))
+            if ($c.Extension -eq '.wim' -or (Test-UFWimFile -Path $c.FullName)) {
+                try { Expand-UFWim -Path $c.FullName -Destination $sub } catch { Write-UFLog -Level Debug -Message $_.Exception.Message }
+                continue
+            }
             New-Item -ItemType Directory -Path $sub -Force | Out-Null
             $x = Invoke-UFNative -FilePath 'expand.exe' -ArgumentList @('-F:*', $c.FullName, $sub) -TimeoutSec 3600
             if ($x.ExitCode -ne 0) { Write-UFLog -Level Debug -Message ("expand {0}: {1}" -f $c.Name, $x.Output.Trim()) }
         }
     }
-    # DISM does not search subfolders of a /Source folder, so name every folder that holds manifests or .mum files.
-    # Busiest folders first, and a cap so the DISM command line stays well under its length limit.
-    $folders = @(Get-ChildItem -LiteralPath $Destination -Recurse -File -Include '*.manifest', '*.mum' -ErrorAction SilentlyContinue |
+    # DISM does not search subfolders of a /Source folder, so name every folder that holds manifests or .mum files,
+    # busiest first, capped so the command line stays well under its length limit. (-Include is not used: with
+    # -LiteralPath it is unreliable on Windows PowerShell 5.1.)
+    $folders = @(Get-ChildItem -LiteralPath $Destination -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -in '.manifest', '.mum' } |
             Group-Object DirectoryName | Sort-Object Count -Descending | Select-Object -First 32 | ForEach-Object { $_.Name })
-    if (-not $folders) { $folders = @($Destination) }
+    if (-not $folders) {
+        Write-UFLog -Level Warn -Message ("{0} unpacked, but no component manifests were found in it." -f (Split-Path -Leaf $Path))
+        $folders = @($Destination)
+    }
     $folders
 }
 
