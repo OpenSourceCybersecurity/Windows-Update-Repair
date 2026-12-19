@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-test:
+    name: Lint and unit tests (${{ matrix.shell }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Pester and PSScriptAnalyzer
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -MinimumVersion 5.5.0 -Force -SkipPublisherCheck -Scope CurrentUser
+          Install-Module PSScriptAnalyzer -MinimumVersion 1.22.0 -Force -Scope CurrentUser
+      - name: PSScriptAnalyzer
+        run: |
+          $r = Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
+          $r | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+          if ($r) { throw "$($r.Count) analyzer finding(s)" }
+      - name: Pester
+        run: |
+          Import-Module Pester -MinimumVersion 5.5.0
+          $c = New-PesterConfiguration
+          $c.Run.Path = './tests'
+          $c.Run.Exit = $true
+          $c.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $c
+      - name: Error code doc is up to date
+        if: matrix.shell == 'pwsh'
+        run: |
+          ./tools/Build-ErrorCodeDoc.ps1
+          git diff --exit-code -- docs/ERROR-CODES.md
+
+  # Runs the real tool on a disposable Windows runner: full diagnosis, a dry run of every repair,
+  # then a real reset of the update components followed by undo, checking the folders come back.
+  windows-smoke:
+    name: Real run on Windows (${{ matrix.shell }})
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Diagnose
+        run: |
+          ./WindowsUpdateRepair.ps1 -ShowOk -ReportPath "$env:RUNNER_TEMP/diagnose"
+          # Exit code 1 means Broken; a fresh runner may legitimately have findings, so only fail on errors.
+          if ($LASTEXITCODE -gt 1) { exit $LASTEXITCODE }
+          exit 0
+      - name: Explain codes
+        run: ./WindowsUpdateRepair.ps1 -Explain 0x800f081f,0x80070643,0x80249999
+      - name: Dry run of every repair
+        run: |
+          ./WindowsUpdateRepair.ps1 -Fix -All -Level Deep -DryRun -Yes -IgnorePendingReboot -SkipNetwork -ReportPath "$env:RUNNER_TEMP/dryrun"
+          $j = Get-Content "$env:RUNNER_TEMP/dryrun/repair-report.json" -Raw | ConvertFrom-Json
+          if (-not $j.DryRun) { throw 'Report is not marked as a dry run' }
+          $bad = @($j.Repairs | Where-Object { $_.Status -notin 'DryRun' })
+          if ($bad) { $bad | Format-Table | Out-String | Write-Host; throw 'Dry run changed status unexpectedly' }
+      - name: Reset components, then undo
+        run: |
+          $sd = Join-Path $env:windir 'SoftwareDistribution'
+          $marker = Join-Path $sd 'wur-ci-marker.txt'
+          Set-Content -LiteralPath $marker -Value 'ci'
+          ./WindowsUpdateRepair.ps1 -Fix -Only ResetComponents -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/repair"
+          $j = Get-Content "$env:RUNNER_TEMP/repair/repair-report.json" -Raw | ConvertFrom-Json
+          $reset = $j.Repairs | Where-Object Id -eq 'ResetComponents'
+          if ($reset.Status -ne 'Done') { throw "ResetComponents: $($reset.Status) $($reset.Message)" }
+          if (Test-Path -LiteralPath $marker) { throw 'SoftwareDistribution was not reset' }
+          ./WindowsUpdateRepair.ps1 -Undo -Yes
+          if (-not (Test-Path -LiteralPath $marker)) { throw 'Undo did not restore SoftwareDistribution' }
+          Write-Host 'Reset and undo round trip OK'
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-${{ matrix.shell }}
+          path: |
+            ${{ runner.temp }}/diagnose
+            ${{ runner.temp }}/dryrun
+            ${{ runner.temp }}/repair
+            C:/ProgramData/WindowsUpdateRepair/runs
+          if-no-files-found: ignore
