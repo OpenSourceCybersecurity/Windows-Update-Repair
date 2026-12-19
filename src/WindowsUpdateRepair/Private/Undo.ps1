@@ -95,9 +95,20 @@ function Invoke-UFUndoChange {
             Invoke-UFWithServicesHeld -Name $svcs -Action {
                 Invoke-UFStep -Description ("move files from {0} back to {1}" -f $Change.Backup, $Change.Original) -Action {
                     if (-not (Test-Path -LiteralPath $Change.Original)) { New-Item -ItemType Directory -Path $Change.Original -Force | Out-Null }
+                    # Whatever was created since the reset goes to the run backup, so the folder ends up exactly as it
+                    # was: an old BITS (ESE) database next to newer log files can keep BITS from starting.
+                    $current = @(Get-ChildItem -LiteralPath $Change.Original -Force -ErrorAction SilentlyContinue)
+                    if ($current) {
+                        $replaced = '{0}.replaced-{1}' -f $Change.Backup, (Get-Date).ToString('yyyyMMddHHmmss')
+                        New-Item -ItemType Directory -Path $replaced -Force | Out-Null
+                        foreach ($c in $current) {
+                            try { Invoke-UFRetry -Services $svcs -Action { Move-Item -LiteralPath $c.FullName -Destination $replaced -Force -ErrorAction Stop } }
+                            catch { Write-UFLog -Level Debug -Message ("Left {0} in place: {1}" -f $c.FullName, $_.Exception.Message) }
+                        }
+                    }
                     foreach ($item in @(Get-ChildItem -LiteralPath $Change.Backup -Force)) {
                         $target = Join-Path $Change.Original $item.Name
-                        # Services may have recreated an item since the reset; keep the new one aside, restore the old one.
+                        # A new item that could not be moved away above: keep it aside here, restore the old one.
                         if (Test-Path -LiteralPath $target) { Rename-Item -LiteralPath $target -NewName ("{0}.undo-{1}" -f $item.Name, (Get-Date).ToString('yyyyMMddHHmmss')) -ErrorAction Stop }
                         Invoke-UFRetry -Services $svcs -Action { Move-Item -LiteralPath $item.FullName -Destination $Change.Original -Force -ErrorAction Stop }
                     }

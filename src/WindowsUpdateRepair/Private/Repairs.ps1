@@ -227,14 +227,59 @@ function Start-UFService {
                 Start-Service -Name $Name -ErrorAction Stop -WarningAction SilentlyContinue
                 return
             } catch {
-                $why = $_.Exception.Message
-                if ($_.Exception.InnerException) { $why = '{0} ({1})' -f $why, $_.Exception.InnerException.Message }
-                if ($i -eq 4) { Write-UFLog -Level Warn -Message ("Could not start {0}: {1}" -f $Name, $why); return }
+                $why = Get-UFExceptionText -Exception $_.Exception
+                if ($i -eq 4) {
+                    Write-UFLog -Level Warn -Message ("Could not start {0}: {1}{2}" -f $Name, $why, (Get-UFServiceStartError -Name $Name))
+                    return
+                }
                 Write-UFLog -Level Debug -Message ("Start {0}, attempt {1}: {2}" -f $Name, $i, $why)
                 Start-Sleep -Seconds (2 * $i)
             }
         }
     }
+}
+
+function Get-UFExceptionText {
+    <#
+    .SYNOPSIS
+    Every distinct message in an exception chain, with the Win32 code where there is one. "Cannot start service
+    BITS" alone hides the reason, which sits two inner exceptions down. Pure, so it is unit-tested.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()] [System.Exception] $Exception)
+    $parts = New-Object System.Collections.ArrayList
+    $e = $Exception
+    $depth = 0
+    while ($e -and $depth -lt 6) {
+        $m = ([string] $e.Message).Trim()
+        if ($e -is [System.ComponentModel.Win32Exception]) { $m = '{0} (Win32 error {1})' -f $m, $e.NativeErrorCode }
+        if ($m -and -not ($parts | Where-Object { $_ -eq $m })) { [void] $parts.Add($m) }
+        $e = $e.InnerException
+        $depth++
+    }
+    ($parts -join ' -> ')
+}
+
+function Get-UFServiceStartError {
+    <#
+    .SYNOPSIS
+    After Start-Service failed for good: what sc.exe says when it starts the service, and the start type the
+    Service Control Manager has (which can differ from the registry until a restart).
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Name)
+    $out = ''
+    try {
+        $r = Invoke-UFNative -FilePath 'sc.exe' -ArgumentList @('start', $Name) -TimeoutSec 60
+        $text = (($r.Output + ' ' + $r.Error) -replace '\s+', ' ').Trim()
+        if ($text -match '(?i)FAILED\s+(\d+):\s*(.+)$') { $out += ('; sc start: error {0}: {1}' -f $Matches[1], $Matches[2].Trim()) }
+        elseif ($r.ExitCode -eq 0) { $out += '; sc start then started it' }
+        $q = Invoke-UFNative -FilePath 'sc.exe' -ArgumentList @('qc', $Name) -TimeoutSec 30
+        if ($q.Output -match '(?im)START_TYPE\s*:\s*\d+\s+(\S+)') { $out += ('; start type: {0}' -f $Matches[1]) }
+    } catch {
+        Write-UFLog -Level Debug -Message ("sc.exe diagnostics for {0}: {1}" -f $Name, $_.Exception.Message)
+    }
+    $out
 }
 
 function Get-UFBackupDir {

@@ -152,8 +152,17 @@ jobs:
           $reset = $j.Repairs | Where-Object Id -eq 'ResetComponents'
           if ($reset.Status -ne 'Done') { throw "ResetComponents: $($reset.Status) $($reset.Message)" }
           if (Test-Path -LiteralPath $marker) { throw 'SoftwareDistribution was not reset' }
+          $bitsBefore = (Get-Service BITS).Status
           ./WindowsUpdateRepair.ps1 -Undo -Yes
           if (-not (Test-Path -LiteralPath $marker)) { throw 'Undo did not restore SoftwareDistribution' }
+          # The services must still work after undo, not only the folders be back.
+          foreach ($n in 'BITS', 'wuauserv', 'CryptSvc') {
+            $svc = Get-Service $n
+            if ($svc.StartType -eq 'Disabled') { Write-Host ("{0} is disabled on this image; not starting it" -f $n); continue }
+            if ($svc.Status -ne 'Running') { Start-Service $n -ErrorAction Stop }
+            Write-Host ("{0}: {1}" -f $n, (Get-Service $n).Status)
+          }
+          Write-Host ("BITS was {0} before the undo" -f $bitsBefore)
           Write-Host 'Reset and undo round trip OK'
       - name: Log bundle for support
         run: |

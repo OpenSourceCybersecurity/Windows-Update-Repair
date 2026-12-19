@@ -667,6 +667,18 @@ Describe 'Full error coverage' {
     }
 }
 
+Describe 'Error text from exception chains' {
+    It 'keeps every distinct message and the Win32 code' {
+        $w = New-Object System.ComponentModel.Win32Exception 1058
+        $inner = New-Object System.InvalidOperationException ("Cannot start service BITS on computer '.'."), $w
+        $outer = New-Object System.Exception ("Service 'BITS' cannot be started."), $inner
+        $t = Get-UFExceptionText -Exception $outer
+        $t | Should -Match "^Service 'BITS' cannot be started\. -> Cannot start service BITS"
+        $t | Should -Match 'Win32 error 1058'
+        Get-UFExceptionText -Exception $null | Should -Be ''
+    }
+}
+
 Describe 'Pending restart details' {
     It 'counts files in PendingFileRenameOperations, not half entries' {
         Get-UFPendingRenameCount -Value @('\??\C:\a.tmp') | Should -Be 1
