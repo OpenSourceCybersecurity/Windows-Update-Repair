@@ -41,7 +41,8 @@ If script execution is blocked, run it once with `powershell -ExecutionPolicy By
 | Network | DNS and TCP to the update endpoints (or your WSUS server), the machine-wide WinHTTP proxy, update servers blocked in the `hosts` file, and TLS 1.2 or 1.3 switched off for WinHTTP or SCHANNEL. |
 | Services, deeper | Broken service registrations (wrong `ImagePath`, `ServiceDll` or account for Windows Update, BITS, Update Orchestrator, Cryptographic Services, Modules Installer) and disabled update scheduled tasks. |
 | Feature updates | `setupact.log` and `setuperr.log` from the last upgrade attempt, with the extended code (`0xC1900101 - 0x4000D`) and the phase it failed in. EFI system partition too full to upgrade. |
-| Repeat failures | The same update failing again and again (usually a driver), which no repair fixes; the tool offers to hide it. |
+| Repeat failures | The same update failing again and again. A driver offer gets hidden; a cumulative update gets installed straight from the Microsoft Update Catalog. |
+| Update blockers | "Stop Windows Update" leftovers: Image File Execution Options hijacks of update programs, outbound firewall rules that block the update services, update servers that a DNS filter or hosts file answers with 0.0.0.0, and a metered connection. |
 | Clock | Skew against a Microsoft endpoint (TLS and signatures fail when the clock is off). |
 | Interference | Third-party security software, WinRE status for `0x80070643`. |
 
@@ -72,6 +73,9 @@ Repairs come in three levels. `-Level Standard` is the default; Deep repairs onl
 | `ManifestRepair` | Standard | no | Fixes broken manifests, payloads and package metadata. See below. |
 | `Sfc` | Standard | no | `sfc /scannow`, after DISM. |
 | `ComponentCleanup` | Standard | no | `DISM /StartComponentCleanup` (never `/ResetBase`, so updates stay uninstallable). |
+| `IfeoCleanup` | Standard | yes | Removes Image File Execution Options "Debugger" hijacks of update programs (wuauclt, UsoClient, TiWorker, DISM and others). |
+| `FirewallRules` | Standard | yes | Disables local outbound firewall rules that block the update services or programs. Group Policy rules are reported, not changed. |
+| `CatalogInstall` | Standard | no | Downloads a cumulative update that keeps failing (or `-CatalogKB`) and its checkpoint update from the Microsoft Update Catalog and installs it with DISM, after the store is repaired. |
 | `HideUpdate` | Standard | yes | Hides an update that keeps failing so the rest can install (`-HideKB`, or the repeat failures it finds). |
 | `SetupDiag` | Safe | no | Downloads Microsoft SetupDiag (signature checked) and runs it on a failed feature update. |
 | `InPlaceRepair` | Deep, manual | no | Last resort: in-place repair upgrade from Windows media of the same build and edition. Keeps apps and files. Never restarts by itself. |
@@ -97,6 +101,7 @@ Repairs come in three levels. `-Level Standard` is the default; Deep repairs onl
 - **Dry run.** `-DryRun` logs every step it would take and changes nothing.
 - **Only what's needed.** The plan comes from the findings. `-Only`, `-Exclude` and `-All` override it.
 - **Restart first.** With a restart pending, only Safe repairs run unless you pass `-IgnorePendingReboot`.
+- **No collisions.** DISM, SFC, cleanup, catalog installs and repair installs wait (up to 30 minutes) while another DISM, an update install, a feature update or an MSI install is running.
 - **Undo.** Every reversible change (renamed folders, moved files, service start modes and permissions, registry exports, proxy) is written to an undo manifest *before* the next step runs, so even an interrupted run can be undone. `-Undo -ListRuns` lists runs.
 - **Restore point.** A system restore point is made before Standard or Deep repairs where Windows allows it (`-NoRestorePoint` to skip).
 - **Before and after.** After repairs the tool diagnoses again and reports the verdict before and after.
@@ -120,6 +125,9 @@ Each run lives in `C:\ProgramData\WindowsUpdateRepair\runs\<run id>\` with the l
 # Run specific repairs only, no prompt.
 .\WindowsUpdateRepair.ps1 -Fix -Only ResetComponents,ManifestRepair,Sfc -Yes
 
+# A cumulative update keeps failing through Windows Update: install it straight from the Microsoft Update Catalog.
+.\WindowsUpdateRepair.ps1 -Fix -CatalogKB KB5048667
+
 # A driver update keeps failing: hide it.
 .\WindowsUpdateRepair.ps1 -Fix -HideKB KB5040000
 
@@ -137,6 +145,12 @@ Each run lives in `C:\ProgramData\WindowsUpdateRepair\runs\<run id>\` with the l
 
 # Safe repairs across the fleet.
 .\WindowsUpdateRepair.ps1 -ComputerName PC1,PC2 -FleetRepair -Level Safe -Yes
+```
+
+Zip every log support will ask for (CBS, DISM, Windows Update, setup, event logs, configuration and a diagnosis):
+
+```powershell
+.\WindowsUpdateRepair.ps1 -CollectLogs
 ```
 
 Fleet mode sends the module code with each call, so nothing needs installing on the targets; they need WinRM enabled. Installing updates over remoting is blocked by Windows itself, so `-Install` runs locally.
@@ -160,12 +174,15 @@ Get-WindowsUpdateErrorInfo 0x80073712
 | `Get-WindowsUpdateRepairCatalog` | List repairs. |
 | `Install-PendingWindowsUpdate` | Search, download and install with per-update results. |
 | `Invoke-WindowsUpdateFleet` | Diagnose or repair many machines over remoting. |
+| `Export-WindowsUpdateLogBundle` | Zip logs, event logs, configuration and a diagnosis for escalation. Nothing is uploaded. |
 
 ## Supported platforms
 
 Windows 11 (build 22000 and later) and Windows Server 2022 (build 20348) and later, including Server 2025, on x64 and Arm64. Windows 10 and Server 2019 or older are refused, because the repairs assume the modern servicing stack (combined SSU and LCU, checkpoint cumulative updates, Update Orchestrator, Delivery Optimization).
 
 Windows PowerShell 5.1 or PowerShell 7+. Administrator rights for repairs; diagnosis runs without them but sees less.
+
+Works in any Windows display language: the tool reads registry values, CBS.log and English DISM output rather than translated command output, and asks the Microsoft Update Catalog for English results (with a fallback when the catalog answers in another language).
 
 ## Error codes
 
@@ -181,7 +198,7 @@ Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
 ./tools/Build-ErrorCodeDoc.ps1   # after editing ErrorCodes.ps1 or ErrorNames.ps1
 ```
 
-The analyzers, planner, error catalog and parsers are pure functions with unit tests that run on any OS. CI also runs the real tool on a disposable Windows Server 2025 runner on both PowerShell editions: a full diagnosis, a dry run of every repair, a real component reset followed by undo, a live lookup of the runner's cumulative update in the Microsoft Update Catalog, a real `ManifestRepair` run, and an end-to-end test that breaks a component in WinSxS on purpose and checks that `ManifestRepair` puts it back.
+The analyzers, planner, error catalog and parsers are pure functions with unit tests that run on any OS. CI also runs the real tool on disposable Windows Server 2025, Windows Server 2022 and Windows 11 Arm64 machines, on both PowerShell editions: a full diagnosis, a dry run of every repair, a real component reset followed by undo, planted update blockers (a hijack and a firewall rule) repaired and undone, a log bundle, and a live download and unpack of the machine's own cumulative update from the Microsoft Update Catalog. A separate end-to-end job breaks a component manifest in WinSxS on purpose, blocks Windows Update as a repair source, and checks that `ManifestRepair` finds it in CBS.log and repairs it, that DISM can repair from the catalog download alone, and that `CatalogInstall` handles a real package.
 
 ## License
 
