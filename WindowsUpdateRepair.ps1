@@ -17,6 +17,11 @@ Lists the updates this PC is missing and why each one is not installing, repairs
 installs the updates, searches again and shows what is left. Add -DryRun to only look.
 
 .EXAMPLE
+.\WindowsUpdateRepair.ps1 -Check -BypassWsus
+Same, for a WSUS client whose server is down or has not approved the updates: searches and installs from
+Microsoft, switching WSUS off for that and back on afterwards (even if the install fails).
+
+.EXAMPLE
 .\WindowsUpdateRepair.ps1 -Fix -DryRun
 Shows every step the repair would take without changing anything.
 
@@ -69,6 +74,7 @@ param(
     [Parameter(ParameterSetName = 'Check', Mandatory)] [switch] $Check,
     [Parameter(ParameterSetName = 'Check')] [switch] $NoInstall,
     [Parameter(ParameterSetName = 'Check')] [switch] $IncludeDrivers,
+    [Parameter(ParameterSetName = 'Check')] [Parameter(ParameterSetName = 'Install')] [switch] $BypassWsus,
     [Parameter(ParameterSetName = 'Fix', Mandatory)] [switch] $Fix,
     [Parameter(ParameterSetName = 'Fix')] [Parameter(ParameterSetName = 'Fleet')] [Parameter(ParameterSetName = 'Check')]
     [ValidateSet('Safe', 'Standard', 'Deep')] [string] $Level = 'Standard',
@@ -182,7 +188,8 @@ switch ($PSCmdlet.ParameterSetName) {
         Assert-Supported
         if (-not $DryRun) { Assert-Admin }
         $p = @{ Level = $Level; DryRun = $DryRun; Force = $Yes; NoInstall = $NoInstall; IncludeDrivers = $IncludeDrivers
-            IgnorePendingReboot = $IgnorePendingReboot; NoRestorePoint = $NoRestorePoint; NoDownload = $NoDownload; SkipNetwork = $SkipNetwork }
+            IgnorePendingReboot = $IgnorePendingReboot; NoRestorePoint = $NoRestorePoint; NoDownload = $NoDownload; SkipNetwork = $SkipNetwork
+            BypassWsus = $BypassWsus }
         if ($Source) { $p.Source = $Source }
         if ($ReportPath) { $p.ReportPath = $ReportPath }
         $r = Invoke-WindowsUpdateCheck @p
@@ -194,7 +201,7 @@ switch ($PSCmdlet.ParameterSetName) {
     'Install' {
         Assert-Supported
         Assert-Admin
-        Install-PendingWindowsUpdate -KB $KB -DryRun:$DryRun -Force:$Yes | Format-Table -AutoSize -Wrap
+        Install-PendingWindowsUpdate -KB $KB -DryRun:$DryRun -BypassWsus:$BypassWsus -Force:$Yes | Format-Table -AutoSize -Wrap
         return
     }
     'Fleet' {

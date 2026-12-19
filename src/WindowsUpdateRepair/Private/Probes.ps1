@@ -232,6 +232,7 @@ function Get-UFPolicyState {
         PauseUpdatesExpiry       = Get-UFRegistryValue -Path 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -Name 'PauseUpdatesExpiryTime'
     }
     $state.UsesWsus = ($state.UseWUServer -eq 1 -and [bool] $state.WUServer)
+    $state.WsusBypassPending = [bool] (Test-UFWsusBypassPending)
     [pscustomobject]$state
 }
 

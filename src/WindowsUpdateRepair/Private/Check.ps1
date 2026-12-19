@@ -37,10 +37,10 @@ function Get-UFMissingUpdates {
     Searches for updates that apply to this PC and are not installed (hidden ones excluded).
     #>
     [CmdletBinding()]
-    param([switch] $IncludeDrivers)
+    param([switch] $IncludeDrivers, [switch] $WindowsUpdate)
     $criteria = "IsInstalled=0 and IsHidden=0 and Type='Software'"
     if ($IncludeDrivers) { $criteria = 'IsInstalled=0 and IsHidden=0' }
-    $scan = Invoke-UFUpdateScan -Criteria $criteria
+    $scan = Invoke-UFUpdateScan -Criteria $criteria -WindowsUpdate:$WindowsUpdate
     if (-not $scan.Ok) { return [pscustomobject]@{ Ok = $false; Code = $scan.Code; Error = $scan.Error; Updates = @() } }
     $items = @(foreach ($u in $scan.Updates) { ConvertTo-UFMissingUpdate -Update $u })
     [pscustomobject]@{ Ok = $true; Code = $null; Error = $null; Updates = $items }

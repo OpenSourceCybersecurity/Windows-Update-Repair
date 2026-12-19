@@ -49,7 +49,19 @@ If script execution is blocked, run it once with `powershell -ExecutionPolicy By
 .\WindowsUpdateRepair.ps1 -Check -DryRun          # read-only
 .\WindowsUpdateRepair.ps1 -Check -NoInstall       # repair the causes, leave installing to Windows Update
 .\WindowsUpdateRepair.ps1 -Check -Level Deep -Yes # allow Deep repairs, no prompt
+.\WindowsUpdateRepair.ps1 -Check -BypassWsus      # WSUS client: get the updates from Microsoft instead
 ```
+
+### WSUS clients
+
+Repairs work on a WSUS client without touching its WSUS settings: `ManifestRepair` and `CatalogInstall` download what they need straight from the Microsoft Update Catalog, and `-Source` takes an ISO. When the WSUS server is down, has not approved an update, or does not host it, `-BypassWsus` (with `-Check` or `-Install`) gets the updates from Microsoft instead:
+
+1. The WSUS settings it changes (`UseWUServer`, and `DoNotConnectToWindowsUpdateInternetLocations` if set) are written to `C:\ProgramData\WindowsUpdateRepair\wsus-bypass.json` first.
+2. WSUS is switched off and Windows Update restarted, only for the search and the install.
+3. The settings are put back, and Windows Update restarted, as soon as that finishes, even if it failed.
+4. If the run is killed, the next run of the tool (any `-Fix`, `-Check`, `-Install` or `-Undo`) switches WSUS back first, and the diagnosis warns about it. Domain Group Policy also puts the settings back at its next refresh.
+
+This installs what Microsoft offers, including updates your WSUS administrator has not approved. With `-DryRun` it only asks Microsoft, without changing any setting (a server that also blocks Windows Update by policy answers `0x8024002E` there).
 
 The HTML and JSON report (in `C:\ProgramData\WindowsUpdateRepair\reports\`) has a table of every missing update with its result and reason. The script exits with 1 if any update is still missing afterwards.
 
@@ -173,6 +185,9 @@ Each run lives in `C:\ProgramData\WindowsUpdateRepair\runs\<run id>\` with the l
 
 # Install one update through the Windows Update Agent with per-update results.
 .\WindowsUpdateRepair.ps1 -Install -KB KB5048685
+
+# Same on a WSUS client, from Microsoft instead of WSUS (WSUS is switched back afterwards).
+.\WindowsUpdateRepair.ps1 -Install -KB KB5048685 -BypassWsus
 
 # Diagnose a fleet over PowerShell remoting: one summary row per machine, plus CSV and per-machine JSON.
 .\WindowsUpdateRepair.ps1 -ComputerName (Get-Content .\servers.txt)

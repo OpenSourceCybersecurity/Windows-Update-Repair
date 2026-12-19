@@ -4,7 +4,7 @@
 BeforeAll {
     $root = Join-Path (Split-Path -Parent $PSScriptRoot) 'src/WindowsUpdateRepair'
     $script:UFVersion = 'test'
-    foreach ($f in 'Core', 'Platform', 'ErrorCodes', 'ErrorNames', 'Probes', 'Cbs', 'Source', 'Analyzers', 'Repairs', 'AdvancedRepairs', 'Blockers', 'Lifecycle', 'SecureBoot', 'Defender', 'Resources', 'Check', 'LogBundle', 'Undo', 'Report') {
+    foreach ($f in 'Core', 'Platform', 'ErrorCodes', 'ErrorNames', 'Probes', 'Cbs', 'Source', 'Analyzers', 'Repairs', 'AdvancedRepairs', 'Blockers', 'Lifecycle', 'SecureBoot', 'Defender', 'Resources', 'Check', 'Wsus', 'LogBundle', 'Undo', 'Report') {
         . (Join-Path $root "Private/$f.ps1")
     }
     . (Join-Path $root 'Public/Public.ps1')
@@ -676,6 +676,38 @@ Describe 'Error text from exception chains' {
         $t | Should -Match "^Service 'BITS' cannot be started\. -> Cannot start service BITS"
         $t | Should -Match 'Win32 error 1058'
         Get-UFExceptionText -Exception $null | Should -Be ''
+    }
+}
+
+Describe 'WSUS bypass' {
+    It 'switches off WSUS, and the Internet block that comes with it, only on a WSUS client' {
+        Get-UFWsusBypassPlan -Policy ([pscustomobject]@{ UseWUServer = $null; DoNotConnectToWU = 1 }) | Should -BeNullOrEmpty
+        Get-UFWsusBypassPlan -Policy ([pscustomobject]@{ UseWUServer = 0; DoNotConnectToWU = $null }) | Should -BeNullOrEmpty
+        $p = @(Get-UFWsusBypassPlan -Policy ([pscustomobject]@{ UseWUServer = 1; WUServer = 'http://wsus:8530'; DoNotConnectToWU = $null }))
+        $p.Count | Should -Be 1
+        $p[0].Name | Should -Be 'UseWUServer'
+        $p[0].Key | Should -Be 'AU'
+        $p[0].Current | Should -Be 1
+        $p[0].Bypass | Should -Be 0
+        $p = @(Get-UFWsusBypassPlan -Policy ([pscustomobject]@{ UseWUServer = 1; WUServer = 'http://wsus:8530'; DoNotConnectToWU = 1 }))
+        @($p.Name) | Should -Be @('UseWUServer', 'DoNotConnectToWindowsUpdateInternetLocations')
+    }
+    It 'switches WSUS back when the action fails, and bypasses only once when nested' {
+        $fake = @{ Enabled = 0; Restored = 0; ActiveInside = $null }
+        # No param block: the stubs take -Confirm:$false and -State into $args.
+        function Enable-UFWsusBypass { $fake.Enabled++; [pscustomobject]@{ Values = @() } }
+        function Restore-UFWsusBypass { $fake.Restored++ }
+        { Invoke-UFWithWsusBypass -Bypass -Action { $fake.ActiveInside = $script:UFWsusBypassActive; throw 'install failed' } } | Should -Throw
+        $fake.Enabled | Should -Be 1
+        $fake.Restored | Should -Be 1
+        $fake.ActiveInside | Should -Be $true
+        $script:UFWsusBypassActive | Should -Be $false
+        $out = Invoke-UFWithWsusBypass -Bypass -Action { Invoke-UFWithWsusBypass -Bypass -Action { 'inner' } }
+        $out | Should -Be 'inner'
+        $fake.Enabled | Should -Be 2
+        $fake.Restored | Should -Be 2
+        Invoke-UFWithWsusBypass -Action { 'plain' } | Should -Be 'plain'
+        $fake.Enabled | Should -Be 2
     }
 }
 

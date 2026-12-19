@@ -822,11 +822,13 @@ function Invoke-UFUpdateScan {
     Runs a Windows Update Agent search. A successful search proves the agent, its services, the datastore and the connection to the update source all work.
     #>
     [CmdletBinding()]
-    param([string] $Criteria = 'IsInstalled=0 and IsHidden=0 and Type=''Software''')
+    param([string] $Criteria = 'IsInstalled=0 and IsHidden=0 and Type=''Software''', [switch] $WindowsUpdate)
     try {
         $session = New-Object -ComObject 'Microsoft.Update.Session'
         $session.ClientApplicationID = 'OS Windows Update Repair'
         $searcher = $session.CreateUpdateSearcher()
+        # 2 = ssWindowsUpdate: ask Microsoft directly instead of the configured WSUS server.
+        if ($WindowsUpdate) { $searcher.ServerSelection = 2 }
         $res = $searcher.Search($Criteria)
         $titles = @()
         foreach ($u in $res.Updates) { $titles += $u.Title }

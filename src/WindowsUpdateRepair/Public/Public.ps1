@@ -77,6 +77,7 @@ function Repair-WindowsUpdate {
     [void] (Assert-UFSupportedPlatform)
     if (-not (Test-UFIsAdmin)) { throw 'Repairs need administrator rights. Start PowerShell with "Run as administrator".' }
     if ($WhatIfPreference) { $DryRun = $true }
+    if (-not $DryRun) { Resume-UFWsusAfterCrash }
     if ($Source) {
         $srcPath = $Source -replace '^(?i)(wim|esd):', '' -replace ':\d+$', ''
         if (-not (Test-Path -LiteralPath $srcPath)) { throw "Repair source not found: $srcPath" }
@@ -226,6 +227,7 @@ function Undo-WindowsUpdateRepair {
     if (-not $changes) { Write-UFLog -Level Info -Message 'That run recorded no reversible changes.'; return }
     if ($WhatIfPreference) { $DryRun = $true }
     if (-not $DryRun -and -not $Force -and -not $PSCmdlet.ShouldProcess($env:COMPUTERNAME, ("Undo {0} change(s) from run {1}" -f $changes.Count, $run.RunId))) { return }
+    if (-not $DryRun) { Resume-UFWsusAfterCrash }
     $script:UFState.LogFile = Join-Path $run.Path 'undo.log'
     $script:UFDryRun = [bool] $DryRun
     $out = New-Object System.Collections.ArrayList
@@ -306,10 +308,14 @@ function Install-PendingWindowsUpdate {
     .SYNOPSIS
     Searches, downloads and installs available updates through the Windows Update Agent, with per-update results.
     .DESCRIPTION
-    Uses the machine's configured source (Windows Update or WSUS). Does not restart the computer; tells you if a
-    restart is needed. Run locally: the Windows Update Agent refuses downloads and installs over PowerShell remoting.
+    Uses the machine's configured source (Windows Update or WSUS). -BypassWsus installs from Microsoft instead:
+    WSUS is switched off for the install and switched back afterwards, even if the install fails. Does not restart
+    the computer; tells you if a restart is needed. Run locally: the Windows Update Agent refuses downloads and
+    installs over PowerShell remoting.
     .EXAMPLE
     Install-PendingWindowsUpdate -KB KB5048685
+    .EXAMPLE
+    Install-PendingWindowsUpdate -BypassWsus -KB KB5048685
     .EXAMPLE
     Install-PendingWindowsUpdate -IncludeDrivers -DryRun
     #>
@@ -318,51 +324,60 @@ function Install-PendingWindowsUpdate {
         [string[]] $KB = @(),
         [switch] $IncludeDrivers,
         [switch] $DryRun,
+        [switch] $BypassWsus,
         [switch] $Force
     )
     [void] (Assert-UFSupportedPlatform)
     if (-not (Test-UFIsAdmin)) { throw 'Installing updates needs administrator rights.' }
-    $criteria = "IsInstalled=0 and IsHidden=0 and Type='Software'"
-    if ($IncludeDrivers) { $criteria = 'IsInstalled=0 and IsHidden=0' }
-    Write-UFLog -Level Step -Message 'Searching for updates'
-    $scan = Invoke-UFUpdateScan -Criteria $criteria
-    if (-not $scan.Ok) {
-        $info = Get-UFErrorInfo -Code $scan.Code
-        throw ("Update search failed: {0} {1}. {2} Run Repair-WindowsUpdate first." -f $scan.Code, $info.Name, $info.Cause)
+    $dry = [bool] ($DryRun -or $WhatIfPreference)
+    if (-not $dry) { Resume-UFWsusAfterCrash }
+    $cmdlet = $PSCmdlet
+    # A dry run only asks Microsoft directly; a real run switches WSUS off for the install and back on after.
+    Invoke-UFWithWsusBypass -Bypass:($BypassWsus -and -not $dry) -Action {
+        $criteria = "IsInstalled=0 and IsHidden=0 and Type='Software'"
+        if ($IncludeDrivers) { $criteria = 'IsInstalled=0 and IsHidden=0' }
+        Write-UFLog -Level Step -Message 'Searching for updates'
+        $scan = Invoke-UFUpdateScan -Criteria $criteria -WindowsUpdate:$BypassWsus
+        if (-not $scan.Ok) {
+            $info = Get-UFErrorInfo -Code $scan.Code
+            $hint = ''
+            if (-not $BypassWsus -and (Get-UFPolicyState).UseWUServer -eq 1) { $hint = ', or add -BypassWsus to install from Microsoft instead of WSUS' }
+            throw ("Update search failed: {0} {1}. {2} Run Repair-WindowsUpdate first{3}." -f $scan.Code, $info.Name, $info.Cause, $hint)
+        }
+        $wanted = New-Object -ComObject 'Microsoft.Update.UpdateColl'
+        $list = New-Object System.Collections.ArrayList
+        foreach ($u in $scan.Updates) {
+            $kbs = @($u.KBArticleIDs | ForEach-Object { "KB$_" })
+            if ($KB -and -not ($kbs | Where-Object { $KB -contains $_ })) { continue }
+            if (-not $u.EulaAccepted) { if (-not $DryRun) { $u.AcceptEula() } }
+            [void] $wanted.Add($u)
+            [void] $list.Add([pscustomobject]@{ Title = $u.Title; KB = ($kbs -join ','); SizeMB = [math]::Round($u.MaxDownloadSize / 1MB, 1) })
+        }
+        if ($wanted.Count -eq 0) { Write-UFLog -Level Ok -Message 'No matching updates to install.'; return @() }
+        foreach ($l in $list) { Write-UFLog -Level Info -Message ("{0} ({1} MB)" -f $l.Title, $l.SizeMB) }
+        if ($dry) { Write-UFLog -Level Info -Message ('[dry run] would install {0} update(s).' -f $wanted.Count); return @($list) }
+        if (-not $Force -and -not $cmdlet.ShouldProcess($env:COMPUTERNAME, ("Install {0} update(s)" -f $wanted.Count))) { return }
+        $session = New-Object -ComObject 'Microsoft.Update.Session'
+        $session.ClientApplicationID = 'OS Windows Update Repair'
+        Write-UFLog -Level Step -Message 'Downloading'
+        $dl = $session.CreateUpdateDownloader()
+        $dl.Updates = $wanted
+        $dlRes = $dl.Download()
+        Write-UFLog -Level Step -Message 'Installing'
+        $inst = $session.CreateUpdateInstaller()
+        $inst.Updates = $wanted
+        $res = $inst.Install()
+        $out = for ($i = 0; $i -lt $wanted.Count; $i++) {
+            $ur = $res.GetUpdateResult($i)
+            $status = switch ([int] $ur.ResultCode) { 2 { 'Succeeded' } 3 { 'SucceededWithErrors' } 4 { 'Failed' } 5 { 'Aborted' } default { 'Unknown' } }
+            $code = ConvertTo-UFHex -Value $ur.HResult
+            $lvl = if ($status -like 'Succeeded*') { 'Ok' } else { 'Error' }
+            Write-UFLog -Level $lvl -Message ("{0}: {1} {2}" -f $wanted.Item($i).Title, $status, $(if ($code -ne '0x00000000') { $code } else { '' }))
+            [pscustomobject]@{ Title = $wanted.Item($i).Title; Result = $status; HResult = $code; DownloadResult = [int] $dlRes.ResultCode; RebootRequired = [bool] $ur.RebootRequired }
+        }
+        if ($res.RebootRequired) { Write-UFLog -Level Warn -Message 'Restart the computer to finish installing.' }
+        @($out)
     }
-    $wanted = New-Object -ComObject 'Microsoft.Update.UpdateColl'
-    $list = New-Object System.Collections.ArrayList
-    foreach ($u in $scan.Updates) {
-        $kbs = @($u.KBArticleIDs | ForEach-Object { "KB$_" })
-        if ($KB -and -not ($kbs | Where-Object { $KB -contains $_ })) { continue }
-        if (-not $u.EulaAccepted) { if (-not $DryRun) { $u.AcceptEula() } }
-        [void] $wanted.Add($u)
-        [void] $list.Add([pscustomobject]@{ Title = $u.Title; KB = ($kbs -join ','); SizeMB = [math]::Round($u.MaxDownloadSize / 1MB, 1) })
-    }
-    if ($wanted.Count -eq 0) { Write-UFLog -Level Ok -Message 'No matching updates to install.'; return @() }
-    foreach ($l in $list) { Write-UFLog -Level Info -Message ("{0} ({1} MB)" -f $l.Title, $l.SizeMB) }
-    if ($DryRun -or $WhatIfPreference) { Write-UFLog -Level Info -Message ('[dry run] would install {0} update(s).' -f $wanted.Count); return @($list) }
-    if (-not $Force -and -not $PSCmdlet.ShouldProcess($env:COMPUTERNAME, ("Install {0} update(s)" -f $wanted.Count))) { return }
-    $session = New-Object -ComObject 'Microsoft.Update.Session'
-    $session.ClientApplicationID = 'OS Windows Update Repair'
-    Write-UFLog -Level Step -Message 'Downloading'
-    $dl = $session.CreateUpdateDownloader()
-    $dl.Updates = $wanted
-    $dlRes = $dl.Download()
-    Write-UFLog -Level Step -Message 'Installing'
-    $inst = $session.CreateUpdateInstaller()
-    $inst.Updates = $wanted
-    $res = $inst.Install()
-    $out = for ($i = 0; $i -lt $wanted.Count; $i++) {
-        $ur = $res.GetUpdateResult($i)
-        $status = switch ([int] $ur.ResultCode) { 2 { 'Succeeded' } 3 { 'SucceededWithErrors' } 4 { 'Failed' } 5 { 'Aborted' } default { 'Unknown' } }
-        $code = ConvertTo-UFHex -Value $ur.HResult
-        $lvl = if ($status -like 'Succeeded*') { 'Ok' } else { 'Error' }
-        Write-UFLog -Level $lvl -Message ("{0}: {1} {2}" -f $wanted.Item($i).Title, $status, $(if ($code -ne '0x00000000') { $code } else { '' }))
-        [pscustomobject]@{ Title = $wanted.Item($i).Title; Result = $status; HResult = $code; DownloadResult = [int] $dlRes.ResultCode; RebootRequired = [bool] $ur.RebootRequired }
-    }
-    if ($res.RebootRequired) { Write-UFLog -Level Warn -Message 'Restart the computer to finish installing.' }
-    @($out)
 }
 
 function Invoke-WindowsUpdateCheck {
@@ -379,8 +394,12 @@ function Invoke-WindowsUpdateCheck {
     4. Installs the missing updates, searches again, and reports each one as installed, installed pending a
        restart, still failing (with the new code), or still waiting, with next steps.
     Never restarts the computer. -DryRun stops after step 3's plan and changes nothing.
+    -BypassWsus searches and installs from Microsoft instead of WSUS. WSUS is switched off only while searching and
+    installing and switched back after each, even on failure; a dry run asks Microsoft without changing anything.
     .EXAMPLE
     Invoke-WindowsUpdateCheck -DryRun
+    .EXAMPLE
+    Invoke-WindowsUpdateCheck -BypassWsus -Force
     .EXAMPLE
     Invoke-WindowsUpdateCheck -Level Deep -Force
     #>
@@ -395,15 +414,24 @@ function Invoke-WindowsUpdateCheck {
         [switch] $NoRestorePoint,
         [switch] $NoDownload,
         [switch] $SkipNetwork,
+        [switch] $BypassWsus,
         [switch] $Force,
         [string] $ReportPath
     )
     [void] (Assert-UFSupportedPlatform)
     if ($WhatIfPreference) { $DryRun = $true }
     if (-not $DryRun -and -not (Test-UFIsAdmin)) { throw 'Repairing and installing updates needs administrator rights. Add -DryRun to only look.' }
+    if (-not $DryRun) { Resume-UFWsusAfterCrash }
 
+    if ($BypassWsus) {
+        $msg = if ($DryRun) { 'Asking Microsoft directly instead of WSUS (a dry run does not change the WSUS settings).' } else { 'Asking Microsoft directly instead of WSUS for the search and the install; WSUS is switched back after each.' }
+        Write-UFLog -Level Info -Message $msg
+    }
     Write-UFLog -Level Step -Message 'Looking for missing updates'
-    $missing = Get-UFMissingUpdates -IncludeDrivers:$IncludeDrivers
+    # Assigned from the output: a variable set inside the action would stay in the action's scope.
+    $missing = Invoke-UFWithWsusBypass -Bypass:($BypassWsus -and -not $DryRun) -Action {
+        Get-UFMissingUpdates -IncludeDrivers:$IncludeDrivers -WindowsUpdate:$BypassWsus
+    } | Select-Object -Last 1
     Write-UFLog -Level Step -Message 'Working out why they are not installing'
     $facts = Get-UFFacts -SkipNetwork:$SkipNetwork
     $base = @(Invoke-UFAnalysis -Facts $facts)
@@ -450,13 +478,18 @@ function Invoke-WindowsUpdateCheck {
         }
         if (-not $NoInstall) {
             Write-UFLog -Level Step -Message 'Installing the missing updates'
-            try {
-                $installs = @(Install-PendingWindowsUpdate -IncludeDrivers:$IncludeDrivers -Force)
-            } catch {
-                Write-UFLog -Level Error -Message $_.Exception.Message
-            }
-            Write-UFLog -Level Step -Message 'Searching again'
-            $after = Get-UFMissingUpdates -IncludeDrivers:$IncludeDrivers
+            $res = Invoke-UFWithWsusBypass -Bypass:$BypassWsus -Action {
+                $rows = @()
+                try {
+                    $rows = @(Install-PendingWindowsUpdate -IncludeDrivers:$IncludeDrivers -BypassWsus:$BypassWsus -Force)
+                } catch {
+                    Write-UFLog -Level Error -Message $_.Exception.Message
+                }
+                Write-UFLog -Level Step -Message 'Searching again'
+                [pscustomobject]@{ Installs = $rows; After = (Get-UFMissingUpdates -IncludeDrivers:$IncludeDrivers -WindowsUpdate:$BypassWsus) }
+            } | Select-Object -Last 1
+            $installs = @($res.Installs | Where-Object { $_ })
+            $after = $res.After
             $outcome = @(Merge-UFCheckOutcome -Before $causes -Installs $installs -After $after)
         }
     }
@@ -486,6 +519,7 @@ function Invoke-WindowsUpdateCheck {
     if ($after) { $report | Add-Member -NotePropertyName ScanCodeAfter -NotePropertyValue $after.Code -Force }
     $report | Add-Member -NotePropertyName Plan -NotePropertyValue $plan -Force
     $report | Add-Member -NotePropertyName DryRun -NotePropertyValue ([bool] $DryRun) -Force
+    $report | Add-Member -NotePropertyName BypassWsus -NotePropertyValue ([bool] $BypassWsus) -Force
     if ($repair) {
         $report | Add-Member -NotePropertyName Repairs -NotePropertyValue @($repair.Repairs) -Force
         $report | Add-Member -NotePropertyName VerdictBefore -NotePropertyValue $report.Verdict -Force

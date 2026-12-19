@@ -19,6 +19,7 @@ $script:UFSourceFiles = @(
     'Private/Defender.ps1'
     'Private/Resources.ps1'
     'Private/Check.ps1'
+    'Private/Wsus.ps1'
     'Private/LogBundle.ps1'
     'Private/Undo.ps1'
     'Private/Report.ps1'

@@ -94,10 +94,14 @@ table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:6px 8px;
     }
     if ($Report.PSObject.Properties['Updates']) {
         [void] $sb.Append('<h2>Missing updates</h2>')
+        if ($Report.PSObject.Properties['BypassWsus'] -and $Report.BypassWsus) {
+            [void] $sb.Append('<div class="card">Searched and installed from Microsoft with WSUS bypassed for the run; the WSUS settings were put back afterwards.</div>')
+        }
         if ($Report.PSObject.Properties['ScanCode'] -and $Report.ScanCode) {
-            [void] $sb.Append(('<div class="card f critical">Windows Update could not search for updates: <code>{0}</code></div>' -f (E $Report.ScanCode)))
-        } elseif (-not $Report.Updates) {
-            [void] $sb.Append('<div class="card">No updates were missing.</div>')
+            [void] $sb.Append(('<div class="card f critical">Windows Update could not search for updates at first: <code>{0}</code></div>' -f (E $Report.ScanCode)))
+        }
+        if (-not $Report.Updates) {
+            if (-not ($Report.PSObject.Properties['ScanCode'] -and $Report.ScanCode)) { [void] $sb.Append('<div class="card">No updates were missing.</div>') }
         } else {
             [void] $sb.Append('<div class="card"><table><tr><th>Update</th><th>KB</th><th>Before</th><th>Result</th><th>Why</th></tr>')
             foreach ($u in $Report.Updates) {
