@@ -235,6 +235,18 @@ Describe 'Parsers' {
         )
         @(Find-UFCbsCorruption -Lines $lines).Count | Should -Be 1
     }
+    It 'ignores summary counters that say zero (seen on a healthy Server 2025 runner)' {
+        $lines = @(
+            '2026-12-19 03:20:00, Info                  CBS    	CSI Payload Corruption:	0'
+            '2026-12-19 03:20:00, Info                  CBS    Count of times corruption detected: 0'
+        )
+        @(Find-UFCbsCorruption -Lines $lines).Count | Should -Be 0
+    }
+    It 'trusts the latest finished scan over older marker lines' {
+        $damage = ConvertFrom-UFCbsLog -Lines @('Checking System Update Readiness.', 'Summary:', 'Operation result: 0x00000000', 'Total Detected Corruption: 0')
+        $store = [pscustomobject]@{ DismHealth = 'Healthy'; DismExit = '0x00000000'; CbsMarkers = @('CSI Payload Corrupt amd64_old\x.dll'); Damage = $damage }
+        Invoke-UFAnalysis -Facts (New-TestFacts @{ Store = $store }) | Where-Object Id -EQ 'STORE-CBS-MARKERS' | Should -BeNullOrEmpty
+    }
 }
 
 Describe 'HTML report' {
@@ -426,6 +438,10 @@ Describe 'Repair sources' {
         (Select-UFCatalogUpdate -Rows $rows -Architecture 'AMD64' -DisplayVersion '24H2').UpdateId | Should -Be 'b'
         (Select-UFCatalogUpdate -Rows $rows -Architecture 'AMD64' -DisplayVersion '25H2').UpdateId | Should -Be 'a'
         (Select-UFCatalogUpdate -Rows $rows -Architecture 'AMD64').UpdateId | Should -Be 'a'
+    }
+    It 'asks for enough free space to download and unpack an update' {
+        Get-UFSpaceNeeded -DownloadBytes 3GB | Should -Be (14GB)
+        Get-UFSpaceNeeded -DownloadBytes 0 | Should -Be (10GB)
     }
     It 'picks the update itself, not its checkpoint, for DISM /Add-Package' {
         $files = @('C:\w\KB5135566\windows11.0-kb5043080-x64_def.msu', 'C:\w\KB5135566\windows11.0-kb5135566-x64_abc.msu')

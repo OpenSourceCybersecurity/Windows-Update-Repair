@@ -191,6 +191,14 @@ function Save-UFCatalogUpdate {
     param([Parameter(Mandatory)] [string] $Kb, [Parameter(Mandatory)] [string] $Destination, [switch] $Server, [string] $Architecture = 'AMD64', [string] $DisplayVersion)
     $info = Get-UFCatalogFiles -Kb $Kb -Architecture $Architecture -Server:$Server -DisplayVersion $DisplayVersion
     New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    # Updates are several GB and unpack to a few times that; refuse rather than fill the disk.
+    $total = [int64] 0
+    foreach ($u in $info.Urls) { $total += Get-UFRemoteSize -Uri $u }
+    $need = Get-UFSpaceNeeded -DownloadBytes $total
+    $free = Get-UFFreeBytes -Path $Destination
+    if ($null -ne $free -and $free -lt $need) {
+        throw ("{0} needs about {1:N0} GB free to download and unpack, and {2} has {3:N1} GB. Free some space (-Only FreeSpace) or pass -Source with Windows media." -f $Kb, ($need / 1GB), ([IO.Path]::GetPathRoot($Destination)), ($free / 1GB))
+    }
     $files = @()
     foreach ($u in $info.Urls) {
         $name = Split-Path -Leaf ([Uri] $u).AbsolutePath
@@ -214,6 +222,35 @@ function Save-UFCatalogUpdate {
         $files += $target
     }
     [pscustomobject]@{ Kb = $Kb; Title = $info.Title; Files = $files }
+}
+
+function Get-UFRemoteSize {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Uri)
+    try {
+        $r = Invoke-WebRequest -Uri $Uri -Method Head -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+        $len = $r.Headers['Content-Length']
+        if ($len -is [array]) { $len = $len[0] }
+        if ($len) { return [int64] $len }
+    } catch { Write-UFLog -Level Debug -Message "Size check for $Uri failed: $_" }
+    [int64] 0
+}
+
+function Get-UFSpaceNeeded {
+    <#
+    .SYNOPSIS
+    Free space needed to download and unpack updates of the given size. Pure, so it is unit-tested.
+    #>
+    [CmdletBinding()]
+    param([int64] $DownloadBytes)
+    if ($DownloadBytes -le 0) { return [int64] 10GB }
+    [int64] ($DownloadBytes * 4 + 2GB)
+}
+
+function Get-UFFreeBytes {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Path)
+    try { return [int64] (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $Path).ProviderPath))).AvailableFreeSpace } catch { return $null }
 }
 
 # ---------------------------------------------------------------- preparing sources

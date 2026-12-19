@@ -67,15 +67,15 @@ function Repair-UFManifestRepair {
     Write-UFLog -Level Info -Message ("Found {0} damaged item(s) (store: {1})." -f $found.Count, $flag)
     foreach ($line in (Format-UFDamage -Items $found)) { Write-UFLog -Level Info -Message "  $line" }
 
-    # Pass 1: Windows Update or the WSUS repair content source.
-    Write-UFLog -Level Info -Message 'Repairing from Windows Update (DISM /RestoreHealth).'
+    # Pass 1: DISM's own sources: the local update cache, Windows Update, or the WSUS repair content source.
+    Write-UFLog -Level Info -Message 'Repairing with DISM /RestoreHealth (local update cache and Windows Update).'
     $r1 = Invoke-UFDism -Arguments @('/Cleanup-Image', '/RestoreHealth')
     $left = @((Get-UFCbsDamage).Unfixed)
     if ($r1.ExitCode -in 0, 3010 -and -not $left) {
         if ($r1.ExitCode -eq 3010) { $Context.RebootNeeded = $true }
-        return ('Repaired {0} item(s) from Windows Update.' -f $found.Count)
+        return ('Repaired {0} item(s) with DISM /RestoreHealth.' -f $found.Count)
     }
-    Write-UFLog -Level Info -Message ("Windows Update could not repair everything ({0}); getting clean copies elsewhere." -f $r1.ExitHex)
+    Write-UFLog -Level Info -Message ("DISM could not repair everything from its own sources ({0}); getting clean copies elsewhere." -f $r1.ExitHex)
 
     # Pass 2: admin source, matching media, or the exact updates from the catalog.
     $src = Get-UFRepairSources -Damage $(if ($left) { $left } else { $found }) -Source $Context.Source -NoDownload:([bool] $Context.NoDownload) -WorkDir $work

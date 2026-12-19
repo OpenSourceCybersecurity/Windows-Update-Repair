@@ -257,7 +257,9 @@ function Test-UFStoreFacts {
         }
     }
     $hasDamage = $Store.PSObject.Properties['Damage'] -and $Store.Damage -and @($Store.Damage.Unfixed).Count -gt 0
-    if (-not $hasDamage -and $Store.CbsMarkers -and $Store.CbsMarkers.Count -gt 0 -and $Store.DismHealth -ne 'Repairable' -and $Store.DismHealth -ne 'NotRepairable') {
+    # When CBS.log holds a finished scan, that scan is the answer; older marker lines are history.
+    $scanKnown = $Store.PSObject.Properties['Damage'] -and $Store.Damage -and $Store.Damage.Summary -and $Store.Damage.Summary.Found
+    if (-not $hasDamage -and -not $scanKnown -and $Store.CbsMarkers -and $Store.CbsMarkers.Count -gt 0 -and $Store.DismHealth -ne 'Repairable' -and $Store.DismHealth -ne 'NotRepairable') {
         New-UFFinding -Id 'STORE-CBS-MARKERS' -Severity Warning -Category 'ComponentStore' -Title 'CBS.log mentions corruption' `
             -Detail 'Recent servicing log entries report corrupt or missing payloads.' -Evidence ($Store.CbsMarkers | Select-Object -First 5) -Recommends @('ManifestRepair', 'Sfc')
     }

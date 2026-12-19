@@ -381,7 +381,8 @@ function Find-UFCbsCorruption {
     $seen = @{}
     $out = New-Object System.Collections.ArrayList
     foreach ($l in $Lines) {
-        if ($l -match $patterns) {
+        # Summary counters such as "CSI Payload Corruption: 0" mean nothing was found.
+        if ($l -match $patterns -and $l -notmatch ':\s*0\s*$') {
             $key = ($l -replace '^\S+\s+\S+\s*', '').Trim()
             if ($key.Length -gt 220) { $key = $key.Substring(0, 220) }
             if (-not $seen.ContainsKey($key)) {
