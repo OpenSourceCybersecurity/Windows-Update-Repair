@@ -964,3 +964,37 @@ Describe 'Opt-in repairs' {
         (Get-UFRepairPlan -Only @('SecureBootCerts') -Level Standard).Selected.Id | Should -Contain 'SecureBootCerts'
     }
 }
+
+Describe 'Undo after a partial failure' {
+    It 'keeps the run open, and a second undo retries only what failed' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('wur-undo-' + [guid]::NewGuid().ToString('N'))
+        $runDir = Join-Path $root 'runs/20261219-010101'
+        New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+        @{ RunId = '20261219-010101'; Changes = @(
+                @{ Type = 'Fake'; RepairId = 'A'; Name = 'first' }
+                @{ Type = 'Fake'; RepairId = 'B'; Name = 'second' }
+            ) } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $runDir 'undo-manifest.json')
+        # Stand-ins for the parts that need Windows; PowerShell resolves these from the caller's scope.
+        function Assert-UFSupportedPlatform { }
+        function Test-UFIsAdmin { $true }
+        function Get-UFDataRoot { $root }
+        $global:UndoCalls = @()
+        $global:FailSecond = $true
+        function Invoke-UFUndoChange { param($Change) $global:UndoCalls += $Change.Name; if ($Change.Name -eq 'second' -and $global:FailSecond) { throw 'locked' }; "put back $($Change.Name)" }
+        try {
+            $r1 = @(Undo-WindowsUpdateRepair -Force)
+            ($r1 | Where-Object RepairId -EQ 'B').Status | Should -Be 'Failed'
+            ($r1 | Where-Object RepairId -EQ 'A').Status | Should -Be 'Done'
+            (Get-UFRunList -Root $root)[0].Undone | Should -BeFalse
+            $global:UndoCalls = @()
+            $global:FailSecond = $false
+            $r2 = @(Undo-WindowsUpdateRepair -Force)
+            $global:UndoCalls | Should -Be @('second')
+            ($r2 | Where-Object RepairId -EQ 'A').Status | Should -Be 'Skipped'
+            (Get-UFRunList -Root $root)[0].Undone | Should -BeTrue
+        } finally {
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Variable -Name UndoCalls, FailSecond -Scope Global -ErrorAction SilentlyContinue
+        }
+    }
+}

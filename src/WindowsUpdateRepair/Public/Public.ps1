@@ -221,9 +221,15 @@ function Undo-WindowsUpdateRepair {
     $out = New-Object System.Collections.ArrayList
     try {
         foreach ($c in $changes) {
+            # A change put back by an earlier, partly failed undo is not put back twice.
+            if ($c.PSObject.Properties['UndoneUtc']) {
+                [void] $out.Add([pscustomobject]@{ Type = $c.Type; RepairId = $c.RepairId; Status = 'Skipped'; Message = 'Already put back by an earlier undo.' })
+                continue
+            }
             try {
                 $m = Invoke-UFUndoChange -Change $c
                 Write-UFLog -Level Ok -Message $m
+                if (-not $DryRun) { $c | Add-Member -NotePropertyName UndoneUtc -NotePropertyValue (Get-Date).ToUniversalTime().ToString('o') -Force }
                 [void] $out.Add([pscustomobject]@{ Type = $c.Type; RepairId = $c.RepairId; Status = $(if ($DryRun) { 'DryRun' } else { 'Done' }); Message = $m })
             } catch {
                 Write-UFLog -Level Error -Message $_.Exception.Message
@@ -231,7 +237,12 @@ function Undo-WindowsUpdateRepair {
             }
         }
         if (-not $DryRun) {
-            $manifest | Add-Member -NotePropertyName UndoneUtc -NotePropertyValue (Get-Date).ToUniversalTime().ToString('o') -Force
+            # The run counts as undone only when every change is back, so a plain -Undo retries what failed.
+            if (-not @($out | Where-Object Status -EQ 'Failed')) {
+                $manifest | Add-Member -NotePropertyName UndoneUtc -NotePropertyValue (Get-Date).ToUniversalTime().ToString('o') -Force
+            } else {
+                Write-UFLog -Level Warn -Message ("Some changes could not be put back. Fix the cause and run -Undo again; only those are retried.")
+            }
             $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
         }
     } finally {
