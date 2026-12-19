@@ -430,6 +430,93 @@ $script:UFErrorCodes = @{
         Cause = 'An installed application is known to be incompatible.'
         Repairs = @()
         Advice = @('Find the app in C:\$WINDOWS.~BT\Sources\Panther\compat*.xml and remove or update it.') }
+    # Reported widely in 2025-2026 forums and Microsoft Q&A for Windows 11 24H2/25H2 and Server 2025 updates.
+    '0x800F0991' = @{ Name = 'Update staging failure (no public symbol)'; Category = 'ComponentStore'
+        Meaning = 'A cumulative update could not be staged.'
+        Cause = 'Seen on 24H2 and later monthly and preview updates: component store damage, a missing dependency, or a stuck update service. DISM /RestoreHealth can fail with the same code.'
+        Repairs = @('ResetComponents', 'ManifestRepair', 'CatalogInstall')
+        Advice = @('If DISM itself fails with 0x800F0991, run -Only InPlaceRepair -Source <ISO of the same version>.', 'On Windows 11 N editions, install the Media Feature Pack under Optional features first.')
+        Reference = $script:UFRefCommon }
+    '0x800F0993' = @{ Name = 'Update install failure (no public symbol)'; Category = 'ComponentStore'
+        Meaning = 'A cumulative update failed to install.'
+        Cause = 'Reported on 24H2 to 26H2 cumulative updates, including a November 2026 known issue Microsoft resolved within a week. Often component store damage; sometimes a known issue in that month''s update.'
+        Repairs = @('ManifestRepair', 'Sfc', 'CatalogInstall')
+        Advice = @('Check the Windows release health page for a known issue with that update before going further.', 'Run winver: if the build already matches the update, it installed and the error is from an earlier attempt.')
+        Reference = 'https://learn.microsoft.com/windows/release-health/' }
+    '0x80240069' = @{ Name = 'WSUS feature update download failure'; Category = 'Agent'
+        Meaning = 'Windows Update failed while downloading an update from WSUS.'
+        Cause = 'Seen in 2025 when WSUS offered the Windows 11 24H2 feature update (the update service stopped during download). Fixed in later cumulative updates.'
+        Repairs = @('ResetComponents', 'CatalogInstall')
+        Advice = @('Install the latest cumulative update first; it carries the fix. Managed fleets can also apply the Known Issue Rollback policy Microsoft published.')
+        Reference = 'https://learn.microsoft.com/windows/release-health/' }
+    '0x80248007' = @{ Name = 'WU_E_DS_NODATA'; Category = 'Cache'
+        Meaning = 'The information requested is not in the update data store.'
+        Cause = 'A damaged or incomplete DataStore.edb, often after an interrupted scan.'
+        Repairs = @('ResetComponents') }
+    '0x800F0806' = @{ Name = 'CBS_E_PENDING'; Category = 'Reboot'
+        Meaning = 'A restart is pending, so servicing cannot continue.'
+        Cause = 'An earlier update or feature change is waiting for a restart.'
+        Repairs = @()
+        Advice = @('Restart the computer (a real restart, not shut down and start), then retry.') }
+    '0x80242006' = @{ Name = 'WU_E_UH_INVALIDMETADATA'; Category = 'Cache'
+        Meaning = 'The update handler found invalid metadata in the update.'
+        Cause = 'Corrupt or partial update metadata in the download cache.'
+        Repairs = @('ResetComponents') }
+    '0x800F0820' = @{ Name = 'CBS_E_CANCEL'; Category = 'Installer'
+        Meaning = 'The servicing operation was cancelled.'
+        Cause = 'The install was interrupted, usually by a shutdown, sleep or power loss during the install.'
+        Repairs = @('ResetComponents')
+        Advice = @('Keep the computer on and plugged in until the update finishes, then retry.') }
+    '0x8000FFFF' = @{ Name = 'E_UNEXPECTED'; Category = 'Agent'
+        Meaning = 'Catastrophic failure.'
+        Cause = 'A generic failure, most often a damaged update cache or component store, sometimes wrong permissions on update folders.'
+        Repairs = @('ResetComponents', 'ManifestRepair') }
+    '0xC1900204' = @{ Name = 'MOSETUP_E_COMPAT_MIGCHOICE_BLOCK'; Category = 'Setup'
+        Meaning = 'Setup cannot keep apps and files with this media.'
+        Cause = 'The media is a different edition, language or architecture than the installed Windows.'
+        Repairs = @('SetupDiag')
+        Advice = @('Use media of the same edition, language and architecture as the installed Windows.')
+        Reference = $script:UFRefSetup }
+    '0xC1900223' = @{ Name = 'MOSETUP_E_UA_DOWNLOAD_FAILED'; Category = 'Setup'
+        Meaning = 'There was a problem downloading or installing the feature update.'
+        Cause = 'The download was blocked or interrupted: a VPN, a DNS filter, a proxy, or a firewall that blocks update servers.'
+        Repairs = @('ResetComponents', 'WinHttpProxy')
+        Advice = @('Disconnect VPNs and DNS filters while the feature update downloads, or use the Installation Assistant or media instead.')
+        Reference = $script:UFRefSetup }
+    '0xC1900107' = @{ Name = 'MOSETUP_E_CLEANUP_PENDING'; Category = 'Setup'
+        Meaning = 'A cleanup from an earlier upgrade attempt is still pending.'
+        Cause = 'The previous feature update attempt has not finished cleaning up.'
+        Repairs = @('FreeSpace')
+        Advice = @('Restart the computer and retry. If it persists, run Disk Cleanup and remove "Previous Windows installation(s)" and "Temporary Windows installation files".')
+        Reference = $script:UFRefSetup }
+    '0x80070780' = @{ Name = 'ERROR_CANT_ACCESS_FILE'; Category = 'ComponentStore'
+        Meaning = 'The file cannot be accessed by the system.'
+        Cause = 'A damaged system or update file, or a file system problem on the system drive.'
+        Repairs = @('ManifestRepair', 'Sfc')
+        Advice = @('If repairs do not help, run chkdsk C: /scan.') }
+    '0x8007045D' = @{ Name = 'ERROR_IO_DEVICE'; Category = 'Disk'
+        Meaning = 'The request could not be performed because of an I/O device error.'
+        Cause = 'A failing disk, a loose cable, or unreliable USB media or storage driver.'
+        Repairs = @('ResetComponents')
+        Advice = @('Check the disk: chkdsk C: /scan and the drive''s SMART status. Back up first if the disk is failing.') }
+    '0x800706BE' = @{ Name = 'RPC_S_CALL_FAILED'; Category = 'ComponentStore'
+        Meaning = 'The remote procedure call failed.'
+        Cause = 'The servicing worker (TiWorker) or DISM host stopped mid-operation, often on component store damage or low memory.'
+        Repairs = @('ManifestRepair')
+        Advice = @('Restart first, close heavy applications, then repair.') }
+    '0x80073D02' = @{ Name = 'ERROR_PACKAGES_IN_USE'; Category = 'Installer'
+        Meaning = 'An app package cannot be updated because it is in use.'
+        Cause = 'A Microsoft Store or inbox app is running while it is being updated.'
+        Repairs = @()
+        Advice = @('Close the app (or sign out and back in) and retry. This is an app update, not a Windows update.') }
+    '0x8009001D' = @{ Name = 'NTE_PROVIDER_DLL_FAIL'; Category = 'Crypto'
+        Meaning = 'A cryptographic provider failed to load.'
+        Cause = 'Cryptographic Services or its catalog database (catroot2) is damaged.'
+        Repairs = @('Services', 'ResetComponents') }
+    '0x80070426' = @{ Name = 'ERROR_SERVICE_NOT_ACTIVE'; Category = 'Services'
+        Meaning = 'The service has not been started.'
+        Cause = 'A required update service (Windows Update, BITS, Cryptographic Services) is disabled or stopped.'
+        Repairs = @('Services') }
 }
 
 function Get-UFErrorInfo {

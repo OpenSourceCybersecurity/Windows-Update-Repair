@@ -8,10 +8,11 @@ The tool explains any code you give it (`-Explain 0x...`) in three layers:
 2. **Named codes**: every code in the Windows Update Agent (wuerror.h), servicing (CBS/PSFX), side-by-side, WinINet, BITS and Delivery Optimization ranges, with its symbolic name and meaning.
 3. **Range rules**: any other code is matched by prefix to a likely cause and first repair, and Windows supplies the system message where it has one.
 
-## Field-tested fixes (89 codes)
+## Field-tested fixes (106 codes)
 
 | Code | Name | Usual cause | Repairs |
 |---|---|---|---|
+| `0x8000FFFF` | E_UNEXPECTED | A generic failure, most often a damaged update cache or component store, sometimes wrong permissions on update folders. | `ResetComponents`, `ManifestRepair` |
 | `0x80070002` | ERROR_FILE_NOT_FOUND | Interrupted or partial download in SoftwareDistribution, or a cleanup tool removed cached files. | `ResetComponents`, `ManifestRepair` |
 | `0x80070003` | ERROR_PATH_NOT_FOUND | Damaged SoftwareDistribution folder or a removed cache path. | `ResetComponents` |
 | `0x80070005` | E_ACCESSDENIED | Broken service permissions, security software blocking servicing, or wrong ACLs on update folders. | `ResetComponents`, `ServiceSecurity` |
@@ -26,7 +27,9 @@ The tool explains any code you give it (`-Explain 0x...`) in three layers:
 | `0x8007041D` | ERROR_SERVICE_REQUEST_TIMEOUT | A hung update service or a very slow system. | `Services`, `ResetComponents` |
 | `0x80070422` | ERROR_SERVICE_DISABLED | Windows Update, BITS or a related service was disabled by a tool, script or policy. | `Services` |
 | `0x80070424` | ERROR_SERVICE_DOES_NOT_EXIST | An update service was deleted or its registration damaged. | `ServiceRegistry`, `ManifestRepair` |
+| `0x80070426` | ERROR_SERVICE_NOT_ACTIVE | A required update service (Windows Update, BITS, Cryptographic Services) is disabled or stopped. | `Services` |
 | `0x8007045B` | ERROR_SHUTDOWN_IN_PROGRESS | The update ran while the machine was shutting down. | manual (see advice) |
+| `0x8007045D` | ERROR_IO_DEVICE | A failing disk, a loose cable, or unreliable USB media or storage driver. | `ResetComponents` |
 | `0x80070490` | ERROR_NOT_FOUND | Component store (WinSxS) corruption. | `ManifestRepair`, `Sfc` |
 | `0x80070570` | ERROR_FILE_CORRUPT | File system or disk errors. | `ResetComponents`, `ManifestRepair` |
 | `0x800705AA` | ERROR_NO_SYSTEM_RESOURCES | Low memory or exhausted kernel resources. | manual (see advice) |
@@ -35,6 +38,8 @@ The tool explains any code you give it (`-Explain 0x...`) in three layers:
 | `0x80070643` | ERROR_INSTALL_FAILURE | MSI-based update failed (.NET, Defender platform), or the WinRE recovery partition is too small for a WinRE update such as KB5034441. | `Services`, `ResetComponents` |
 | `0x80070652` | ERROR_INSTALL_ALREADY_RUNNING | An MSI install or a previous update is still running or waiting for a restart. | manual (see advice) |
 | `0x800706BA` | RPC_S_SERVER_UNAVAILABLE | A Windows Update service crashed or is stopped. | `Services`, `ResetComponents` |
+| `0x800706BE` | RPC_S_CALL_FAILED | The servicing worker (TiWorker) or DISM host stopped mid-operation, often on component store damage or low memory. | `ManifestRepair` |
+| `0x80070780` | ERROR_CANT_ACCESS_FILE | A damaged system or update file, or a file system problem on the system drive. | `ManifestRepair`, `Sfc` |
 | `0x80070BC2` | ERROR_SUCCESS_REBOOT_REQUIRED | Not a failure. A restart is pending. | manual (see advice) |
 | `0x80070BC9` | ERROR_FAIL_REBOOT_REQUIRED | Pending servicing operations. | manual (see advice) |
 | `0x8007139F` | ERROR_INVALID_STATE | Update services or the update cache are in an inconsistent state. | `Services`, `ResetComponents` |
@@ -54,13 +59,17 @@ The tool explains any code you give it (`-Explain 0x...`) in three layers:
 | `0x80073712` | ERROR_SXS_COMPONENT_STORE_CORRUPT | Damaged or missing files in WinSxS. | `ManifestRepair`, `Sfc` |
 | `0x80073715` | ERROR_SXS_MANIFEST_IDENTITY_SAME_BUT_CONTENTS_DIFFERENT | A corrupt or tampered manifest in the component store. | `ManifestRepair` |
 | `0x8007371B` | ERROR_SXS_TRANSACTION_CLOSURE_INCOMPLETE | Component store corruption, often after a failed earlier update. | `ManifestRepair`, `Sfc` |
+| `0x80073D02` | ERROR_PACKAGES_IN_USE | A Microsoft Store or inbox app is running while it is being updated. | manual (see advice) |
+| `0x8009001D` | NTE_PROVIDER_DLL_FAIL | Cryptographic Services or its catalog database (catroot2) is damaged. | `Services`, `ResetComponents` |
 | `0x80092004` | CRYPT_E_NOT_FOUND | Catalog database (catroot2) damage, or a required servicing stack update is missing. | `ResetComponents` |
 | `0x80096004` | TRUST_E_CERT_SIGNATURE | Corrupt catalog database or SSL inspection rewriting certificates. | `ResetComponents` |
 | `0x800B0101` | CERT_E_EXPIRED | The system clock is wrong. | `TimeSync` |
 | `0x800B0109` | CERT_E_UNTRUSTEDROOT | Out-of-date root certificates or SSL inspection. | manual (see advice) |
 | `0x800F0805` | CBS_E_INVALID_PACKAGE | The wrong package for this Windows version or architecture, or a damaged download. | `ResetComponents` |
+| `0x800F0806` | CBS_E_PENDING | An earlier update or feature change is waiting for a restart. | manual (see advice) |
 | `0x800F080D` | CBS_E_MANIFEST_INVALID_ITEM | A corrupt manifest in the update or in the component store. | `ManifestRepair`, `ResetComponents` |
 | `0x800F081F` | CBS_E_SOURCE_MISSING | DISM could not download repair files (WSUS or blocked internet) and no local source was given. | `ManifestRepair` |
+| `0x800F0820` | CBS_E_CANCEL | The install was interrupted, usually by a shutdown, sleep or power loss during the install. | `ResetComponents` |
 | `0x800F0823` | CBS_E_NEW_SERVICING_STACK_REQUIRED | The servicing stack is older than the update needs, or a checkpoint update is missing. | `ResetComponents` |
 | `0x800F0831` | CBS_E_STORE_CORRUPTION | A previous cumulative update was not fully installed or its files were removed. | `ManifestRepair`, `ResetComponents` |
 | `0x800F0900` | CBS_E_XML_PARSER_FAILURE | A corrupt manifest in the component store. | `ManifestRepair` |
@@ -72,6 +81,8 @@ The tool explains any code you give it (`-Explain 0x...`) in three layers:
 | `0x800F0984` | PSFX_E_MATCHING_BINARY_MISSING | A file was removed from WinSxS (cleanup tools) or lost to disk errors. | `ManifestRepair`, `Sfc` |
 | `0x800F0986` | PSFX_E_APPLY_FORWARD_DELTA_FAILED | The base files the delta update builds on are damaged. | `ManifestRepair`, `ResetComponents` |
 | `0x800F0988` | PSFX_E_INVALID_DELTA_COMBINATION | Superseded components in WinSxS are confusing servicing. | `ComponentCleanup`, `ResetComponents` |
+| `0x800F0991` | Update staging failure (no public symbol) | Seen on 24H2 and later monthly and preview updates: component store damage, a missing dependency, or a stuck update service. DISM /RestoreHealth can fail with the same code. | `ResetComponents`, `ManifestRepair`, `CatalogInstall` |
+| `0x800F0993` | Update install failure (no public symbol) | Reported on 24H2 to 26H2 cumulative updates, including a November 2026 known issue Microsoft resolved within a week. Often component store damage; sometimes a known issue in that month's update. | `ManifestRepair`, `Sfc`, `CatalogInstall` |
 | `0x80200053` | BG_E_VALIDATION_FAILED | A proxy or filter changed the download. | `BitsQueue`, `ResetComponents` |
 | `0x80240016` | WU_E_INSTALL_NOT_ALLOWED | Pending restart or another installer running. | manual (see advice) |
 | `0x80240017` | WU_E_NOT_APPLICABLE | Wrong architecture, edition or language, a missing prerequisite (often the servicing stack update), or the update is already superseded or installed. | manual (see advice) |
@@ -79,8 +90,10 @@ The tool explains any code you give it (`-Explain 0x...`) in three layers:
 | `0x80240022` | WU_E_ALL_UPDATES_FAILED | Damaged update cache or component store. | `ResetComponents`, `ManifestRepair` |
 | `0x8024002E` | WU_E_WU_DISABLED | Group Policy points the machine at WSUS and blocks Microsoft Update. | manual (see advice) |
 | `0x80240034` | WU_E_DOWNLOAD_FAILED | BITS or Delivery Optimization failure, proxy problems, or a corrupt partial download. | `BitsQueue`, `ResetComponents` |
+| `0x80240069` | WSUS feature update download failure | Seen in 2025 when WSUS offered the Windows 11 24H2 feature update (the update service stopped during download). Fixed in later cumulative updates. | `ResetComponents`, `CatalogInstall` |
 | `0x80240438` | WU_E_PT_ENDPOINT_UNREACHABLE | Firewall, proxy or DNS blocks the update service. | `WinHttpProxy` |
 | `0x80240FFF` | WU_E_UNEXPECTED | Corrupt datastore. On WSUS this often follows syncing the "Upgrades" classification to old servers. | `ResetComponents` |
+| `0x80242006` | WU_E_UH_INVALIDMETADATA | Corrupt or partial update metadata in the download cache. | `ResetComponents` |
 | `0x8024200B` | WU_E_UH_INSTALLERFAILURE | Servicing or component store problem. | `ManifestRepair`, `ResetComponents` |
 | `0x80242016` | WU_E_UH_POSTREBOOTUNEXPECTEDSTATE | The restart that finishes the update was interrupted or rolled back. | `ResetComponents`, `ManifestRepair` |
 | `0x80242017` | WU_E_UH_NEW_SERVICING_STACK_REQUIRED | A prerequisite servicing stack or checkpoint update is missing. | `ResetComponents` |
@@ -95,12 +108,16 @@ The tool explains any code you give it (`-Explain 0x...`) in three layers:
 | `0x8024402F` | WU_E_PT_ECP_SUCCEEDED_WITH_ERRORS | Content filtering or SSL inspection altering downloads. | `ResetComponents` |
 | `0x80246007` | WU_E_DM_NOTDOWNLOADED | BITS download failed or the cache was cleared mid-install. | `BitsQueue`, `ResetComponents` |
 | `0x80246008` | WU_E_DM_FAILTOCONNECTTOBITS | BITS is disabled, broken or has a corrupt job queue. | `Services`, `BitsQueue`, `ServiceSecurity` |
+| `0x80248007` | WU_E_DS_NODATA | A damaged or incomplete DataStore.edb, often after an interrupted scan. | `ResetComponents` |
 | `0x8024A000` | WU_E_AU_NOSERVICE | Windows Update service is not running correctly. | `Services`, `ResetComponents` |
 | `0x80D02002` | DO_E_DOWNLOAD_NO_PROGRESS | A proxy, firewall or very slow link stalls Delivery Optimization downloads. | `ResetComponents`, `WinHttpProxy` |
 | `0x80D05001` | DO_E_HTTP_BLOCKSIZE_MISMATCH | A proxy or caching appliance is altering range requests. | `WinHttpProxy` |
 | `0xC1900101` | SETUP_ROLLBACK (driver) | An incompatible driver, often storage, display, or antivirus filter drivers. | manual (see advice) |
+| `0xC1900107` | MOSETUP_E_CLEANUP_PENDING | The previous feature update attempt has not finished cleaning up. | `FreeSpace` |
 | `0xC1900200` | SETUP_HARDWARE_NOT_MET | CPU, TPM, Secure Boot, RAM or disk requirements not met. | manual (see advice) |
+| `0xC1900204` | MOSETUP_E_COMPAT_MIGCHOICE_BLOCK | The media is a different edition, language or architecture than the installed Windows. | `SetupDiag` |
 | `0xC1900208` | SETUP_INCOMPATIBLE_APP | An installed application is known to be incompatible. | manual (see advice) |
+| `0xC1900223` | MOSETUP_E_UA_DOWNLOAD_FAILED | The download was blocked or interrupted: a VPN, a DNS filter, a proxy, or a firewall that blocks update servers. | `ResetComponents`, `WinHttpProxy` |
 
 ## Range rules
 
@@ -131,7 +148,7 @@ Used for any code without a field-tested entry. The first matching prefix wins.
 | `0xC19...` | Setup | A Windows Setup (feature update) failure. | `SetupDiag` |
 | `0x8007...` | Win32 | A Windows system error during update processing. | `ResetComponents` |
 
-## Named codes (375 more)
+## Named codes (371 more)
 
 Repairs come from the range rules above.
 
@@ -166,7 +183,6 @@ Repairs come from the range rules above.
 | `0x800F0802` | CBS_E_ALREADY_INITIALIZED | The servicing session was already initialized. |
 | `0x800F0803` | CBS_E_INVALID_PARAMETER | An invalid parameter was passed to servicing. |
 | `0x800F0804` | CBS_E_OPEN_FAILED | Servicing could not open the package. |
-| `0x800F0806` | CBS_E_PENDING | The operation could not complete because a restart is pending. |
 | `0x800F0807` | CBS_E_NOT_INSTALLABLE | The package is not installable. |
 | `0x800F0808` | CBS_E_IMAGE_NOT_ACCESSIBLE | The Windows image could not be accessed. |
 | `0x800F0809` | CBS_E_ARRAY_ELEMENT_MISSING | An element in a servicing array is missing. |
@@ -190,7 +206,6 @@ Repairs come from the range rules above.
 | `0x800F081C` | CBS_E_EXCESSIVE_EVALUATION | Servicing hit too many evaluations. |
 | `0x800F081D` | CBS_E_CYCLE_EVALUATION | A dependency cycle was found while evaluating packages. |
 | `0x800F081E` | CBS_E_NOT_APPLICABLE | The package is not applicable to this image. |
-| `0x800F0820` | CBS_E_CANCEL | The servicing operation was cancelled. |
 | `0x800F0821` | CBS_E_ABORT | The servicing operation was aborted (often a timeout). |
 | `0x800F0822` | CBS_E_ILLEGAL_COMPONENT_UPDATE | An illegal component update was attempted. |
 | `0x800F0824` | CBS_E_SOURCE_NOT_IN_LIST | The source is not in the list of allowed sources. |
@@ -321,7 +336,6 @@ Repairs come from the range rules above.
 | `0x80242003` | WU_E_UH_REMOTEALREADYACTIVE | A remote update handler is already running. |
 | `0x80242004` | WU_E_UH_DOESNOTSUPPORTACTION | The update handler does not support the requested action. |
 | `0x80242005` | WU_E_UH_WRONGHANDLER | The update handler was used for an update it does not handle. |
-| `0x80242006` | WU_E_UH_INVALIDMETADATA | The update handler found invalid metadata in the update. |
 | `0x80242007` | WU_E_UH_INSTALLERHUNG | The installer took too long and was stopped. |
 | `0x80242008` | WU_E_UH_OPERATIONCANCELLED | The operation was cancelled by the update handler. |
 | `0x80242009` | WU_E_UH_BADHANDLERXML | The XML in the update's handler-specific data was invalid. |
@@ -433,7 +447,6 @@ Repairs come from the range rules above.
 | `0x80248004` | WU_E_DS_TABLEINCORRECT | The data store contains a table with unexpected columns. |
 | `0x80248005` | WU_E_DS_INVALIDTABLENAME | A table could not be opened because the table is not in the data store. |
 | `0x80248006` | WU_E_DS_BADVERSION | The current and expected versions of the data store do not match. |
-| `0x80248007` | WU_E_DS_NODATA | The information requested is not in the data store. |
 | `0x80248008` | WU_E_DS_MISSINGDATA | The data store is missing required information or has a NULL in a required column. |
 | `0x80248009` | WU_E_DS_MISSINGREF | The data store is missing required information or has a reference to missing license terms. |
 | `0x8024800A` | WU_E_DS_UNKNOWNHANDLER | The update was not processed because its handler could not be recognized. |
