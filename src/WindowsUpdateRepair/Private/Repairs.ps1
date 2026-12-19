@@ -179,7 +179,19 @@ function Start-UFService {
     if ($svc.StartType -eq 'Disabled') { Write-UFLog -Level Warn -Message "$Name is disabled; not starting it."; return }
     if ($svc.Status -eq 'Running') { return }
     Invoke-UFStep -Description "start service $Name" -Action {
-        try { Start-Service -Name $Name -ErrorAction Stop -WarningAction SilentlyContinue } catch { Write-UFLog -Level Warn -Message ("Could not start {0}: {1}" -f $Name, $_.Exception.Message) }
+        # A service that was stopped a moment ago can refuse to start while it finishes stopping; retry briefly.
+        for ($i = 1; $i -le 4; $i++) {
+            try {
+                Start-Service -Name $Name -ErrorAction Stop -WarningAction SilentlyContinue
+                return
+            } catch {
+                $why = $_.Exception.Message
+                if ($_.Exception.InnerException) { $why = '{0} ({1})' -f $why, $_.Exception.InnerException.Message }
+                if ($i -eq 4) { Write-UFLog -Level Warn -Message ("Could not start {0}: {1}" -f $Name, $why); return }
+                Write-UFLog -Level Debug -Message ("Start {0}, attempt {1}: {2}" -f $Name, $i, $why)
+                Start-Sleep -Seconds (2 * $i)
+            }
+        }
     }
 }
 
