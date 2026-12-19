@@ -553,6 +553,16 @@ Describe 'Repair sources' {
         (Select-UFCatalogUpdate -Rows $rows -Architecture 'ARM64' -Server).UpdateId | Should -Be 'a'
         Select-UFCatalogUpdate -Rows $rows -Architecture 'AMD64' | Should -BeNullOrEmpty
     }
+    It 'still finds the update when the catalog answers in Dutch and glues the architecture to a word' {
+        # Exact title the Server 2025 runner got from the catalog in December 2026 ("voorx64").
+        $rows = @(
+            [pscustomobject]@{ UpdateId = 'n'; Title = '2026-12- Cumulatieve update voor op Microsoft server operating system version 24H2 voorx64 gebaseerde systemen (KB5143580) (26100.34034)' }
+            [pscustomobject]@{ UpdateId = 'r'; Title = '2026-12- Cumulatieve update voor op Microsoft server operating system version 24H2 voorarm64 gebaseerde systemen (KB5143580) (26100.34034)' }
+        )
+        (Select-UFCatalogUpdate -Rows $rows -Architecture 'AMD64' -Server -DisplayVersion '24H2').UpdateId | Should -Be 'n'
+        (Select-UFCatalogUpdate -Rows $rows -Architecture 'ARM64' -Server).UpdateId | Should -Be 'r'
+        Select-UFCatalogUpdate -Rows $rows -Architecture 'AMD64' | Should -BeNullOrEmpty
+    }
     It 'prefers the catalog row for the installed version when one KB serves two' {
         $rows = @(
             [pscustomobject]@{ UpdateId = 'a'; Title = '2026-12 Cumulative Update for Windows 11, version 25H2 for x64-based Systems (KB5135566)' }
