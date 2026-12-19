@@ -11,7 +11,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Let a running check finish (the break-and-repair job takes ~40 minutes); a newer push waits its turn.
+  cancel-in-progress: false
 
 jobs:
   lint-and-test:
