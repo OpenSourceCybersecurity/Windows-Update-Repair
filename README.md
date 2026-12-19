@@ -195,7 +195,7 @@ Works in any Windows display language: the tool reads registry values, CBS.log a
 
 ## Error codes
 
-`-Explain` decodes any code in three layers. About 90 codes that people hit and report online have a field-tested cause and fix. Every code in the Windows Update Agent, servicing (CBS/PSFX), side-by-side, WinINet, BITS and Delivery Optimization ranges (about 460 in all) is named and explained. Anything else is matched by range to a likely cause and first repair, with the Windows system message. See [docs/ERROR-CODES.md](docs/ERROR-CODES.md).
+`-Explain` decodes any code in three layers. About 110 codes that people hit and report online have a field-tested cause and fix. Every code in the Windows Update Agent, servicing (CBS/PSFX), side-by-side, WinINet, BITS and Delivery Optimization ranges (about 480 in all) is named and explained. Anything else is matched by range to a likely cause and first repair, with the Windows system message. See [docs/ERROR-CODES.md](docs/ERROR-CODES.md).
 
 ## Development
 
