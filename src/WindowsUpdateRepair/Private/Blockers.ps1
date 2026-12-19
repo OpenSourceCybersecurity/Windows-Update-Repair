@@ -129,12 +129,12 @@ function Test-UFIfeoFacts {
     if ($core) {
         New-UFFinding -Id 'IFEO-HIJACK' -Severity Critical -Category 'Blockers' -Title 'Update programs are hijacked so they never run' `
             -Detail 'An Image File Execution Options "Debugger" value starts another program instead. "Stop Windows Update" tools do this; updates then fail with odd errors.' `
-            -Evidence @($core | ForEach-Object { "{0} -> {1}" -f $_.Exe, $_.Debugger }) -Recommends @('IfeoCleanup')
+            -Evidence @($core | ForEach-Object { "{0} -> {1}" -f $_.Exe, $_.Debugger } | Select-Object -Unique) -Recommends @('IfeoCleanup')
     }
     if ($popup) {
         New-UFFinding -Id 'IFEO-NOTIFY' -Severity Info -Category 'Blockers' -Title 'Update reminder pop-ups are switched off' `
             -Detail 'Image File Execution Options "Debugger" values stop the restart and reminder notifications. Updates still install; restarts may be missed.' `
-            -Evidence @($popup | ForEach-Object { "{0} -> {1}" -f $_.Exe, $_.Debugger })
+            -Evidence @($popup | ForEach-Object { "{0} -> {1}" -f $_.Exe, $_.Debugger } | Select-Object -Unique)
     }
 }
 
@@ -182,14 +182,19 @@ function Repair-UFIfeoCleanup {
     param([hashtable] $Context)
     $hits = @(Get-UFIfeoState | Where-Object Core)
     if (-not $hits) { return 'No update program is hijacked.' }
+    $removed = @()
     foreach ($h in $hits) {
+        # The 32-bit view of this key can be the same key as the native one; then it is already gone.
+        if (-not $script:UFDryRun -and $null -eq (Get-UFRegistryValue -Path ('Registry::' + $h.Key) -Name 'Debugger')) { continue }
         Invoke-UFStep -Description ("remove the Debugger hijack on {0} ({1})" -f $h.Exe, $h.Debugger) -Action {
             [void] (Export-UFRegistryKey -Key $h.Key -RepairId 'IfeoCleanup' -FileName ("ifeo-{0}-{1}.reg" -f $h.Exe, [Math]::Abs($h.Key.GetHashCode())))
             Remove-ItemProperty -LiteralPath ('Registry::' + $h.Key) -Name 'Debugger' -ErrorAction Stop
         }
+        $removed += $h.Exe
     }
-    if ($script:UFDryRun) { return ('Would remove {0} hijack(s).' -f $hits.Count) }
-    ('Removed {0} hijack(s): {1}.' -f $hits.Count, (($hits | ForEach-Object { $_.Exe }) -join ', '))
+    $names = @($removed | Select-Object -Unique)
+    if ($script:UFDryRun) { return ('Would remove the hijack(s) on {0}.' -f ($names -join ', ')) }
+    ('Removed the hijack(s) on {0}.' -f ($names -join ', '))
 }
 
 function Repair-UFFirewallRules {

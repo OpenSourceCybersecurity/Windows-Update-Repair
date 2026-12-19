@@ -166,6 +166,12 @@ jobs:
               $d = Get-ChildItem "$env:RUNNER_TEMP/reports/blockers-diagnose" -Filter *.json | Select-Object -First 1 | Get-Content -Raw | ConvertFrom-Json
               foreach ($id in 'IFEO-HIJACK', 'FIREWALL-BLOCK') { if (-not ($d.Findings | Where-Object Id -eq $id)) { throw "Diagnosis missed $id" } }
               ./WindowsUpdateRepair.ps1 -Fix -Only IfeoCleanup,FirewallRules -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/blockers"
+              $r = Get-Content "$env:RUNNER_TEMP/reports/blockers/repair-report.json" -Raw | ConvertFrom-Json
+              foreach ($id in 'IfeoCleanup', 'FirewallRules') {
+                  $x = $r.Repairs | Where-Object Id -eq $id
+                  Write-Host ("{0}: {1} - {2}" -f $id, $x.Status, $x.Message)
+                  if ($x.Status -ne 'Done') { throw "$id did not finish: $($x.Status) $($x.Message)" }
+              }
               if ((Get-ItemProperty -Path $ifeo -ErrorAction SilentlyContinue).Debugger) { throw 'The IFEO hijack is still there' }
               if ((Get-NetFirewallRule -Name 'WUR-CI-Block').Enabled -ne 'False') { throw 'The firewall rule is still enabled' }
               ./WindowsUpdateRepair.ps1 -Undo -Yes
