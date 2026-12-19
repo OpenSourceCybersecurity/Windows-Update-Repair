@@ -119,6 +119,18 @@ jobs:
           ./WindowsUpdateRepair.ps1 -Undo -Yes
           if (-not (Test-Path -LiteralPath $marker)) { throw 'Undo did not restore SoftwareDistribution' }
           Write-Host 'Reset and undo round trip OK'
+      - name: Log bundle for support
+        run: |
+          ./WindowsUpdateRepair.ps1 -CollectLogs -ReportPath "$env:RUNNER_TEMP/bundle"
+          $zip = Get-ChildItem "$env:RUNNER_TEMP/bundle" -Filter *.zip | Select-Object -First 1
+          if (-not $zip) { throw 'No log bundle was written' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $z = [IO.Compression.ZipFile]::OpenRead($zip.FullName)
+          try { $names = @($z.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }) } finally { $z.Dispose() }
+          Write-Host ("{0}: {1:N1} MB, {2} files" -f $zip.Name, ($zip.Length / 1MB), $names.Count)
+          foreach ($want in 'README.txt', 'CBS/CBS.log', 'DISM/dism.log', 'EventLogs/System.evtx', 'State/hotfixes.txt', 'Diagnosis/diagnosis.json') {
+              if ($names -notcontains $want) { throw "The bundle is missing $want" }
+          }
       - name: Update blockers, removed then put back by undo
         run: |
           $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\UsoClient.exe'

@@ -16,6 +16,7 @@
         'Get-WindowsUpdateRepairCatalog'
         'Install-PendingWindowsUpdate'
         'Invoke-WindowsUpdateFleet'
+        'Export-WindowsUpdateLogBundle'
     )
     CmdletsToExport      = @()
     VariablesToExport    = @()

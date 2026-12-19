@@ -52,6 +52,10 @@ Hides an update that keeps failing (usually a driver) so the rest can install.
 .\WindowsUpdateRepair.ps1 -Undo
 
 .EXAMPLE
+.\WindowsUpdateRepair.ps1 -CollectLogs
+Zips CBS, DISM, Windows Update and setup logs, event logs, update configuration and a diagnosis for support.
+
+.EXAMPLE
 .\WindowsUpdateRepair.ps1 -ComputerName (Get-Content servers.txt)
 Diagnoses many computers over PowerShell remoting and writes a fleet summary.
 #>
@@ -79,6 +83,8 @@ param(
     [Parameter(ParameterSetName = 'Catalog', Mandatory)] [switch] $ListRepairs,
     [Parameter(ParameterSetName = 'Install', Mandatory)] [switch] $Install,
     [Parameter(ParameterSetName = 'Install')] [string[]] $KB = @(),
+
+    [Parameter(ParameterSetName = 'Collect', Mandatory)] [switch] $CollectLogs,
 
     [Parameter(ParameterSetName = 'Fleet', Mandatory)] [string[]] $ComputerName,
     [Parameter(ParameterSetName = 'Fleet')] [pscredential] $Credential,
@@ -143,6 +149,13 @@ switch ($PSCmdlet.ParameterSetName) {
             }
         }
         Write-Host ''
+        return
+    }
+    'Collect' {
+        Assert-Supported
+        Assert-Admin
+        $zip = Export-WindowsUpdateLogBundle -Path $ReportPath
+        Write-Host ("Log bundle: {0}" -f $zip) -ForegroundColor White
         return
     }
     'Catalog' {

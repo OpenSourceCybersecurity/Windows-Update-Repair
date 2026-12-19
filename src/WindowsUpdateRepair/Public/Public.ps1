@@ -237,6 +237,22 @@ function Undo-WindowsUpdateRepair {
     @($out)
 }
 
+function Export-WindowsUpdateLogBundle {
+    <#
+    .SYNOPSIS
+    Collects Windows Update, servicing and setup logs, event logs, configuration and a diagnosis into one zip.
+    .DESCRIPTION
+    For escalating to Microsoft support, a vendor or a colleague. Nothing is uploaded. The logs include the computer
+    name and may include user names in paths; review before sharing. Returns the zip path.
+    .EXAMPLE
+    Export-WindowsUpdateLogBundle -Path C:\Temp
+    #>
+    [CmdletBinding()]
+    param([string] $Path, [ValidateRange(1, 365)] [int] $Days = 30, [switch] $SkipDiagnosis)
+    [void] (Assert-UFSupportedPlatform)
+    New-UFLogBundle -Directory $Path -Days $Days -SkipDiagnosis:$SkipDiagnosis
+}
+
 function Get-WindowsUpdateErrorInfo {
     <#
     .SYNOPSIS

@@ -14,6 +14,7 @@ $script:UFSourceFiles = @(
     'Private/Repairs.ps1'
     'Private/AdvancedRepairs.ps1'
     'Private/Blockers.ps1'
+    'Private/LogBundle.ps1'
     'Private/Undo.ps1'
     'Private/Report.ps1'
     'Public/Public.ps1'
@@ -29,4 +30,5 @@ Export-ModuleMember -Function @(
     'Get-WindowsUpdateRepairCatalog'
     'Install-PendingWindowsUpdate'
     'Invoke-WindowsUpdateFleet'
+    'Export-WindowsUpdateLogBundle'
 )
