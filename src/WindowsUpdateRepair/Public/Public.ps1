@@ -68,7 +68,8 @@ function Repair-WindowsUpdate {
         [switch] $Force,
         [string] $ReportPath,
         [switch] $NoDownload,
-        [string[]] $HideKB = @()
+        [string[]] $HideKB = @(),
+        [string[]] $CatalogKB = @()
     )
     [void] (Assert-UFSupportedPlatform)
     if (-not (Test-UFIsAdmin)) { throw 'Repairs need administrator rights. Start PowerShell with "Run as administrator".' }
@@ -78,7 +79,11 @@ function Repair-WindowsUpdate {
         if (-not (Test-Path -LiteralPath $srcPath)) { throw "Repair source not found: $srcPath" }
     }
     $HideKB = @($HideKB | ForEach-Object { if ($_ -match '^\d+$') { "KB$_" } else { $_.ToUpperInvariant() } })
-    if ($HideKB -and -not $Only) { $Only = @('HideUpdate') }
+    $CatalogKB = @($CatalogKB | ForEach-Object { if ($_ -match '^\d+$') { "KB$_" } else { $_.ToUpperInvariant() } })
+    if (-not $Only) {
+        if ($HideKB) { $Only += 'HideUpdate' }
+        if ($CatalogKB) { $Only += 'CatalogInstall' }
+    }
 
     $runDir = Initialize-UFRun
     $script:UFDryRun = [bool] $DryRun
@@ -98,7 +103,7 @@ function Repair-WindowsUpdate {
         }
 
         $results = New-Object System.Collections.ArrayList
-        $context = @{ Source = $Source; RebootNeeded = $false; Scan = $null; Facts = $facts; NoDownload = [bool] $NoDownload; HideKb = $HideKB }
+        $context = @{ Source = $Source; RebootNeeded = $false; Scan = $null; Facts = $facts; NoDownload = [bool] $NoDownload; HideKb = $HideKB; CatalogKb = $CatalogKB }
         $realRepairs = @($plan.Selected | Where-Object { $_.Id -ne 'Rescan' })
         if (-not $realRepairs) {
             Write-UFLog -Level Ok -Message 'Nothing to repair at this level.'

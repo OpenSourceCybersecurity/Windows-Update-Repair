@@ -4,7 +4,8 @@
 param(
     [string] $Component,
     [Parameter(Mandatory)] [string] $WorkDir,
-    [switch] $RunDism
+    [switch] $RunDism,
+    [switch] $TryInstall
 )
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot '../../src/WindowsUpdateRepair/WindowsUpdateRepair.psd1') -Force
@@ -57,5 +58,13 @@ if ($RunDism) {
     $dismArgs = @('/Online', '/English', '/Cleanup-Image', '/RestoreHealth') + @($src.DismSources | ForEach-Object { "/Source:$_" }) + '/LimitAccess'
     & dism.exe @dismArgs
     if ($LASTEXITCODE -ne 0) { throw "DISM /RestoreHealth with the catalog source returned $LASTEXITCODE" }
+}
+if ($TryInstall) {
+    # The runner already has this update, so DISM should say it is installed or not applicable; either way this
+    # runs the same install code CatalogInstall uses, against a real package with its checkpoint beside it.
+    $lcu = ($src.Packages | Select-Object -First 1).Path
+    $res = & (Get-Module WindowsUpdateRepair) { param($p) Install-UFCatalogPackage -Path $p } $lcu
+    Write-Host ("Install-UFCatalogPackage: {0} ({1}) {2}" -f $res.Status, $res.ExitHex, $res.Message)
+    if ($res.Status -notin 'Installed', 'NotApplicable') { throw "Installing the catalog package failed: $($res.Message)" }
 }
 Write-Host 'Catalog repair source OK'

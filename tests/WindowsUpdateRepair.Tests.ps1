@@ -204,6 +204,38 @@ Describe 'Repair plan' {
     }
 }
 
+Describe 'Install from the catalog' {
+    It 'picks cumulative updates that keep failing and are not installed since' {
+        $d = Get-Date
+        $hist = [pscustomobject]@{ Available = $true; Items = @(
+                [pscustomobject]@{ Date = $d.AddDays(-1); Title = '2026-12 Cumulative Update for Windows 11, version 24H2 for x64-based Systems (KB5135566)'; Result = 'Failed'; HResult = '0x80070002'; Kb = 'KB5135566' }
+                [pscustomobject]@{ Date = $d.AddDays(-2); Title = '2026-12 Cumulative Update for Windows 11, version 24H2 for x64-based Systems (KB5135566)'; Result = 'Failed'; HResult = '0x80070002'; Kb = 'KB5135566' }
+                [pscustomobject]@{ Date = $d.AddDays(-3); Title = '2026-11 Cumulative Update for Windows 11, version 24H2 for x64-based Systems (KB5130000)'; Result = 'Failed'; HResult = '0x800F0922'; Kb = 'KB5130000' }
+                [pscustomobject]@{ Date = $d.AddDays(-4); Title = '2026-10 Cumulative Update for Windows 11, version 24H2 for x64-based Systems (KB5120000)'; Result = 'Failed'; HResult = '0x80240022'; Kb = 'KB5120000' }
+                [pscustomobject]@{ Date = $d.AddDays(-6); Title = '2026-09 Cumulative Update for Windows 11, version 24H2 for x64-based Systems (KB5110000)'; Result = 'Failed'; HResult = '0x80073712'; Kb = 'KB5110000' }
+                [pscustomobject]@{ Date = $d.AddDays(-5); Title = '2026-09 Cumulative Update for Windows 11, version 24H2 for x64-based Systems (KB5110000)'; Result = 'Succeeded'; HResult = '0x00000000'; Kb = 'KB5110000' }
+                [pscustomobject]@{ Date = $d.AddDays(-1); Title = '2026-12 Cumulative Update for .NET Framework 3.5 and 4.8.1 for Windows 11 (KB5136000)'; Result = 'Failed'; HResult = '0x80073712'; Kb = 'KB5136000' }
+                [pscustomobject]@{ Date = $d.AddDays(-2); Title = '2026-12 Cumulative Update for .NET Framework 3.5 and 4.8.1 for Windows 11 (KB5136000)'; Result = 'Failed'; HResult = '0x80073712'; Kb = 'KB5136000' }
+            )
+        }
+        $c = Get-UFCatalogInstallCandidates -History $hist
+        @($c.Kb) | Should -Be @('KB5135566', 'KB5130000')
+        ($c | Where-Object Kb -EQ 'KB5135566').Failures | Should -Be 2
+        $f = Invoke-UFAnalysis -Facts (New-TestFacts @{ History = $hist }) | Where-Object Id -EQ 'CATALOG-KB5135566'
+        $f.Recommends | Should -Contain 'CatalogInstall'
+        $plan = Get-UFRepairPlan -Findings @($f)
+        $ids = @($plan.Selected.Id)
+        [array]::IndexOf($ids, 'ManifestRepair') | Should -BeLessThan ([array]::IndexOf($ids, 'CatalogInstall'))
+    }
+    It 'reads DISM /Add-Package results' {
+        (ConvertFrom-UFAddPackageExit -ExitHex '0x00000000').Status | Should -Be 'Installed'
+        (ConvertFrom-UFAddPackageExit -ExitHex '0x00000BC2').Reboot | Should -BeTrue
+        (ConvertFrom-UFAddPackageExit -ExitHex '0x800f081e').Status | Should -Be 'NotApplicable'
+        (ConvertFrom-UFAddPackageExit -ExitHex '0x80070BC9').Status | Should -Be 'NeedsRestart'
+        (ConvertFrom-UFAddPackageExit -ExitHex '0x800F0922').Status | Should -Be 'Failed'
+    }
+}
+
 Describe 'Servicing busy check' {
     It 'is idle when TiWorker is only loaded' {
         @(Test-UFServicingBusy -Snapshot ([pscustomobject]@{ Processes = @('TiWorker'); TiWorkerCpu = 0.2; SampleSeconds = 8; InstallerRunning = $false })).Count | Should -Be 0

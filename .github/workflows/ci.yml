@@ -92,6 +92,12 @@ jobs:
           if (-not ($r.Urls | Where-Object { $_ -match '\.(msu|cab)$' })) { throw 'The catalog gave no update package URL' }
       - name: Unpack this machine's update from the catalog as a repair source
         run: ./tests/ci/Test-CatalogSource.ps1 -WorkDir "$env:RUNNER_TEMP\catalog-source"
+      - name: Dry run of installing an update from the catalog
+        run: |
+          ./WindowsUpdateRepair.ps1 -Fix -CatalogKB KB5043080 -DryRun -Yes -IgnorePendingReboot -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/catalog-dryrun"
+          $j = Get-Content "$env:RUNNER_TEMP/reports/catalog-dryrun/repair-report.json" -Raw | ConvertFrom-Json
+          $m = $j.Repairs | Where-Object Id -eq 'CatalogInstall'
+          if ($m.Status -ne 'DryRun' -or $m.Message -notmatch 'KB5043080') { throw "Unexpected: $($m.Status) $($m.Message)" }
       - name: Dry run of every repair
         run: |
           ./WindowsUpdateRepair.ps1 -Fix -All -Level Deep -DryRun -Yes -IgnorePendingReboot -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/dryrun"
@@ -189,7 +195,20 @@ jobs:
       - name: Catalog repair source for the broken component
         # DISM usually fixes a broken manifest from Windows' local update cache, so the step above may not need the
         # catalog. This exercises that path for real and has DISM repair using only the downloaded update.
-        run: ./tests/ci/Test-CatalogSource.ps1 -Component (Get-Content "$env:RUNNER_TEMP/broken.txt" -Raw).Trim() -WorkDir "$env:RUNNER_TEMP\catalog-source" -RunDism
+        run: ./tests/ci/Test-CatalogSource.ps1 -Component (Get-Content "$env:RUNNER_TEMP/broken.txt" -Raw).Trim() -WorkDir "$env:RUNNER_TEMP\catalog-source" -RunDism -TryInstall
+      - name: CatalogInstall for this machine's own update
+        run: |
+          $kb = & (Import-Module ./src/WindowsUpdateRepair/WindowsUpdateRepair.psd1 -Force -PassThru) {
+              $p = Get-UFPlatform
+              Resolve-UFKbForBuild -Build $p.Build -Ubr $p.Ubr -Server:((Test-UFSupportedPlatform -Platform $p).IsServer) -Mode AtMost
+          }
+          Write-Host "This machine's update: $kb"
+          ./WindowsUpdateRepair.ps1 -Fix -CatalogKB $kb -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/catalog-install"
+          $j = Get-Content "$env:RUNNER_TEMP/reports/catalog-install/repair-report.json" -Raw | ConvertFrom-Json
+          $m = $j.Repairs | Where-Object Id -eq 'CatalogInstall'
+          Write-Host ("CatalogInstall: {0} - {1}" -f $m.Status, $m.Message)
+          if ($m.Status -ne 'Done') { throw 'CatalogInstall failed' }
+          if (Test-Path 'C:/ProgramData/WindowsUpdateRepair/runs/*/catalog') { throw 'Downloaded files were left behind' }
       - name: Remove the test policy
         if: always()
         run: Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Servicing' -Name UseWindowsUpdate -ErrorAction SilentlyContinue

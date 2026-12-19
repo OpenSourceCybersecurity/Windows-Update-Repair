@@ -19,6 +19,9 @@ $script:UFRepairCatalog += @(
     [pscustomobject]@{ Id = 'ManifestRepair';  Order = 62; Level = 'Standard'; Manual = $false; Reversible = $false; Reboot = $false; Minutes = 45
         Name = 'Repair broken manifests and packages'
         Description = 'Scans the component store, lists every corrupt or missing manifest, payload and package, repairs from Windows Update, then from -Source, matching media, or the exact cumulative updates that shipped the damaged versions (downloaded from the Microsoft Update Catalog), and reinstalls packages whose manifest is missing.' }
+    [pscustomobject]@{ Id = 'CatalogInstall';  Order = 85; Level = 'Standard'; Manual = $false; Reversible = $false; Reboot = $true;  Minutes = 30
+        Name = 'Install the failing update from the Microsoft Update Catalog'
+        Description = 'For a cumulative update that keeps failing through Windows Update (or the KBs given with -CatalogKB): downloads it and any checkpoint update it needs from the Microsoft Update Catalog, checks the Microsoft signature, and installs it with DISM. Runs after the component store is repaired.' }
     [pscustomobject]@{ Id = 'HideUpdate';      Order = 90; Level = 'Standard'; Manual = $false; Reversible = $true;  Reboot = $false; Minutes = 2
         Name = 'Hide an update that keeps failing'
         Description = 'Hides updates that fail over and over for reasons a repair cannot fix (driver offers, WinRE partition updates), or the KBs given with -HideKB. Undo unhides them.' }
@@ -317,6 +320,119 @@ function Test-UFServiceRegistryBroken {
 }
 
 # ---------------------------------------------------------------- updates that loop
+
+# ---------------------------------------------------------------- install from the catalog
+
+function Test-UFOsCumulativeTitle {
+    [CmdletBinding()]
+    param([AllowEmptyString()] [string] $Title)
+    ($Title -match '(?i)Cumulative Update' -and $Title -match '(?i)Windows 11|server operating system|Windows Server' -and
+        $Title -notmatch '(?i)\.NET|Dynamic|Safe OS|Setup|Preview of Quality Rollup')
+}
+
+function Get-UFCatalogInstallCandidates {
+    <#
+    .SYNOPSIS
+    Cumulative updates worth installing straight from the catalog: failed twice or more, or once with a servicing
+    error, and not installed successfully since. Pure, so it is unit-tested.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()] $History)
+    if (-not $History -or -not $History.Items) { return @() }
+    $items = @($History.Items | Where-Object { $_.Kb -and (Test-UFOsCumulativeTitle -Title $_.Title) })
+    $out = @(foreach ($g in ($items | Group-Object Kb)) {
+            $fails = @($g.Group | Where-Object Result -EQ 'Failed' | Sort-Object Date -Descending)
+            if (-not $fails) { continue }
+            $later = @($g.Group | Where-Object { $_.Result -eq 'Succeeded' -and $_.Date -gt $fails[0].Date })
+            if ($later) { continue }
+            $servicing = @($fails | Where-Object { [string] $_.HResult -match '^0x(800F08|800F09|80073[67]|80242)' })
+            if ($fails.Count -ge 2 -or $servicing) {
+                [pscustomobject]@{ Kb = $g.Name; Title = $fails[0].Title; Failures = $fails.Count; LastCode = $fails[0].HResult; LastFailed = $fails[0].Date }
+            }
+        })
+    # Most recent failure first.
+    @($out | Sort-Object LastFailed -Descending)
+}
+
+function ConvertFrom-UFAddPackageExit {
+    <#
+    .SYNOPSIS
+    Classifies a DISM /Add-Package result. Pure, so it is unit-tested.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $ExitHex)
+    switch ($ExitHex.ToUpperInvariant()) {
+        '0X00000000' { return [pscustomobject]@{ Status = 'Installed'; Reboot = $false; Message = 'installed' } }
+        '0X00000BC2' { return [pscustomobject]@{ Status = 'Installed'; Reboot = $true; Message = 'installed; restart to finish' } }
+        '0X800F081E' { return [pscustomobject]@{ Status = 'NotApplicable'; Reboot = $false; Message = 'not applicable: already installed or superseded by a newer update' } }
+        '0X80070BC9' { return [pscustomobject]@{ Status = 'NeedsRestart'; Reboot = $true; Message = 'a restart is pending; restart and run again' } }
+        '0X800F0823' { return [pscustomobject]@{ Status = 'Failed'; Reboot = $false; Message = 'needs a newer servicing stack; install the latest servicing stack or cumulative update first' } }
+    }
+    [pscustomobject]@{ Status = 'Failed'; Reboot = $false; Message = $null }
+}
+
+function Test-UFKbInstalled {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Kb)
+    try { return [bool] (Get-HotFix -Id $Kb -ErrorAction Stop) } catch { return $false }
+}
+
+function Install-UFCatalogPackage {
+    <#
+    .SYNOPSIS
+    Installs a downloaded cumulative update with DISM. Checkpoint updates in the same folder are found by DISM.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Path)
+    $r = Invoke-UFDism -Arguments @('/Add-Package', "/PackagePath:$Path") -TimeoutSec 7200
+    $c = ConvertFrom-UFAddPackageExit -ExitHex $r.ExitHex
+    if ($c.Status -eq 'Failed' -and -not $c.Message) {
+        $info = Get-UFErrorInfo -Code $r.ExitHex
+        $c.Message = ('failed with {0} ({1}). {2}' -f $r.ExitHex, $info.Name, $info.Cause).Trim()
+    }
+    $c | Add-Member -NotePropertyName ExitHex -NotePropertyValue $r.ExitHex -PassThru
+}
+
+function Repair-UFCatalogInstall {
+    [CmdletBinding()]
+    param([hashtable] $Context)
+    $targets = [ordered]@{}
+    foreach ($k in @($Context.CatalogKb)) { if ($k) { $targets[$k] = 'requested' } }
+    if (-not $targets.Count -and $Context.Facts) {
+        foreach ($c in @(Get-UFCatalogInstallCandidates -History $Context.Facts.History)) { $targets[$c.Kb] = ("failed {0} time(s), last {1}" -f $c.Failures, $c.LastCode) }
+    }
+    if (-not $targets.Count) { return 'No cumulative update needs installing from the catalog.' }
+    if ($script:UFDryRun) {
+        foreach ($k in $targets.Keys) { Write-UFLog -Level Info -Message ("[dry run] would download {0} ({1}) from the Microsoft Update Catalog, check its signature and install it with DISM" -f $k, $targets[$k]) }
+        return ('Would install {0} from the Microsoft Update Catalog.' -f ($targets.Keys -join ', '))
+    }
+    if ($Context.NoDownload) { throw ('{0} needs downloading from the Microsoft Update Catalog, but -NoDownload is set.' -f ($targets.Keys -join ', ')) }
+    $plat = Get-UFPlatform
+    $support = Test-UFSupportedPlatform -Platform $plat
+    $work = Join-Path $script:UFState.RunDir 'catalog'
+    $done = @(); $failed = @()
+    try {
+        foreach ($kb in $targets.Keys) {
+            if (Test-UFKbInstalled -Kb $kb) { $done += "$kb is already installed"; continue }
+            Write-UFLog -Level Info -Message ("Getting {0} from the Microsoft Update Catalog ({1})." -f $kb, $targets[$kb])
+            $dl = Save-UFCatalogUpdate -Kb $kb -Destination (Join-Path $work $kb) -Server:$support.IsServer -Architecture $plat.Architecture -DisplayVersion $plat.DisplayVersion
+            $lcu = Select-UFLcuFile -Files $dl.Files -Kb $kb
+            if (-not $lcu) { $failed += "$kb (the download had no package named for it)"; continue }
+            Write-UFLog -Level Info -Message ("Installing {0} with DISM. This takes 10 to 40 minutes." -f (Split-Path -Leaf $lcu))
+            $res = Install-UFCatalogPackage -Path $lcu
+            if ($res.Reboot) { $Context.RebootNeeded = $true }
+            switch ($res.Status) {
+                'Installed' { $done += "$kb $($res.Message)" }
+                'NotApplicable' { $done += "$kb $($res.Message)" }
+                default { $failed += "$kb $($res.Message)" }
+            }
+        }
+    } finally {
+        Remove-UFWorkFolder -Path $work
+    }
+    if ($failed) { throw (($failed + $done) -join '; ') }
+    ($done -join '; ')
+}
 
 $script:UFHideableCodes = @('0x80070103', '0x8024C001', '0x8024C002', '0x8024C003', '0x8024C004', '0x8024C005', '0x8024C006', '0x8024C007', '0x8024C008', '0x8024CFFF')
 

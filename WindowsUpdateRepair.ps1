@@ -37,6 +37,11 @@ Runs every recommended repair including Deep ones, repairs the component store f
 Last resort: an in-place repair upgrade that keeps apps and files. Needs media of the same build and edition.
 
 .EXAMPLE
+.\WindowsUpdateRepair.ps1 -Fix -CatalogKB KB5048667
+Downloads that cumulative update (and any checkpoint update it needs) from the Microsoft Update Catalog and
+installs it with DISM. The usual fix when an update keeps failing through Windows Update.
+
+.EXAMPLE
 .\WindowsUpdateRepair.ps1 -Fix -HideKB KB5040000
 Hides an update that keeps failing (usually a driver) so the rest can install.
 
@@ -64,6 +69,7 @@ param(
     [Parameter(ParameterSetName = 'Fix')] [switch] $InstallUpdates,
     [Parameter(ParameterSetName = 'Fix')] [switch] $NoDownload,
     [Parameter(ParameterSetName = 'Fix')] [string[]] $HideKB = @(),
+    [Parameter(ParameterSetName = 'Fix')] [string[]] $CatalogKB = @(),
 
     [Parameter(ParameterSetName = 'Undo', Mandatory)] [switch] $Undo,
     [Parameter(ParameterSetName = 'Undo')] [string] $RunId,
@@ -91,7 +97,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # "powershell -File" passes "a,b" as one string; accept comma lists either way.
-foreach ($listParam in 'Explain', 'Only', 'Exclude', 'KB', 'HideKB', 'ComputerName') {
+foreach ($listParam in 'Explain', 'Only', 'Exclude', 'KB', 'HideKB', 'CatalogKB', 'ComputerName') {
     $v = Get-Variable -Name $listParam -ValueOnly -ErrorAction SilentlyContinue
     if ($v) { Set-Variable -Name $listParam -Value @($v -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 }
@@ -170,7 +176,7 @@ switch ($PSCmdlet.ParameterSetName) {
         $p = @{
             Level = $Level; Only = $Only; Exclude = $Exclude; All = $All; DryRun = $DryRun
             IgnorePendingReboot = $IgnorePendingReboot; NoRestorePoint = $NoRestorePoint; SkipNetwork = $SkipNetwork; Force = $Yes
-            NoDownload = $NoDownload; HideKB = $HideKB
+            NoDownload = $NoDownload; HideKB = $HideKB; CatalogKB = $CatalogKB
         }
         if ($Source) { $p.Source = $Source }
         if ($ReportPath) { $p.ReportPath = $ReportPath }

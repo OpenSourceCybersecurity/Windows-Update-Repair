@@ -318,6 +318,12 @@ function Invoke-UFAnalysis {
         $all += New-UFFinding -Id ('LOOP-' + ($c.Title -replace '\W', '').Substring(0, [math]::Min(40, ($c.Title -replace '\W', '').Length))) -Severity Warning -Category 'Errors' `
             -Title ("Keeps failing: {0}" -f $c.Title) -Detail ("{0} ({1} failures). A repair will not stop this; hiding the update does." -f $c.Reason, $c.Failures) -Recommends @('HideUpdate')
     }
+    foreach ($c in @(Get-UFCatalogInstallCandidates -History $Facts.History)) {
+        $all += New-UFFinding -Id ('CATALOG-' + $c.Kb) -Severity Warning -Category 'Errors' `
+            -Title ("{0} keeps failing through Windows Update" -f $c.Kb) `
+            -Detail ("{0} failed {1} time(s), last with {2}. After the component store is repaired, installing it straight from the Microsoft Update Catalog usually gets past this." -f $c.Title, $c.Failures, $c.LastCode) `
+            -Recommends @('ResetComponents', 'ManifestRepair', 'CatalogInstall')
+    }
     foreach ($e in @($Facts.ProbeErrors)) {
         if ($e) { $all += New-UFFinding -Id ('PROBE-' + ($e -split ':')[0]) -Severity Info -Category 'Tool' -Title ("Check could not run: {0}" -f $e) }
     }
