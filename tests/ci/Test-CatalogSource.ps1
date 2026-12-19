@@ -13,7 +13,9 @@ Import-Module (Join-Path $PSScriptRoot '../../src/WindowsUpdateRepair/WindowsUpd
 if (-not $Component) {
     $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
     $ver = '10.0.{0}.{1}' -f $cv.CurrentBuildNumber, $cv.UBR
-    $Component = (Get-ChildItem "$env:windir\WinSxS\Manifests" -Filter "amd64_microsoft-windows-*_$($ver)_*.manifest" | Sort-Object Length | Select-Object -First 1).BaseName
+    $arch = 'amd64'
+    if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { $arch = 'arm64' }
+    $Component = (Get-ChildItem "$env:windir\WinSxS\Manifests" -Filter "$($arch)_microsoft-windows-*_$($ver)_*.manifest" | Sort-Object Length | Select-Object -First 1).BaseName
     if (-not $Component) { throw "No component manifest at $ver" }
 }
 Write-Host "Component: $Component"
