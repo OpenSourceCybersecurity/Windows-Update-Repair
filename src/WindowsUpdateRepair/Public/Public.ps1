@@ -106,7 +106,8 @@ function Repair-WindowsUpdate {
 
         $rebootPending = ($facts.Reboot -and $facts.Reboot.Pending -and -not $IgnorePendingReboot)
         $plan = Get-UFRepairPlan -Findings $findings -Level $Level -Only $Only -Exclude $Exclude -All:$All -RebootPending:$rebootPending
-        Write-UFPlan -Plan $plan
+        # A caller that passes -Facts (the check) has already shown the summary and this same plan.
+        if (-not $Facts) { Write-UFPlan -Plan $plan }
         if (-not $Source -and ($plan.Selected.Id -contains 'DismRestore') -and ($findings | Where-Object { $_.Id -eq 'POLICY-NO-REPAIR-SOURCE' })) {
             Write-UFLog -Level Warn -Message 'This WSUS client cannot download DISM repair files. Without -Source, DismRestore will likely fail with 0x800F081F.'
         }

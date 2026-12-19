@@ -49,7 +49,7 @@ function Get-UFMissingUpdates {
 # What holds back an update that has not failed, most decisive first. The first matching finding is the reason.
 $script:UFWaitReasons = @(
     @{ Pattern = '^OS-EOS$'; Text = 'This Windows version is out of support, so newer updates are not offered.' }
-    @{ Pattern = '^REBOOT-PENDING'; Text = 'A restart is pending; Windows installs more updates only after it.' }
+    @{ Pattern = '^REBOOT-PENDING'; Text = 'A restart is pending; updates that change system files wait for it.' }
     @{ Pattern = '^POLICY-PAUSED'; Text = 'Updates are paused.' }
     @{ Pattern = '^POLICY-AU-OFF'; Text = 'Automatic Updates is turned off by policy, so nothing installs on its own.' }
     @{ Pattern = '^NET-METERED$'; Text = 'The connection is metered, so downloads wait.' }

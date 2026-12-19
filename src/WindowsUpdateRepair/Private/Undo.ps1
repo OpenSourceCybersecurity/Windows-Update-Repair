@@ -156,14 +156,15 @@ function Invoke-UFUndoChange {
             return "Disabled $($Change.Path)$($Change.Name) again."
         }
         'CertAdded' {
-            $n = 0
+            # The step action runs in its own scope; count through a shared table.
+            $removed = @{ N = 0 }
             Invoke-UFStep -Description ("remove {0} root certificate(s) the repair added" -f @($Change.Thumbprints).Count) -Action {
                 foreach ($t in @($Change.Thumbprints)) {
                     $c = Join-Path $Change.Store $t
-                    if (Test-Path -LiteralPath $c) { Remove-Item -LiteralPath $c -Force -ErrorAction Stop; $n++ }
+                    if (Test-Path -LiteralPath $c) { Remove-Item -LiteralPath $c -Force -ErrorAction Stop; $removed.N = $removed.N + 1 }
                 }
             }
-            return "Removed $n added root certificate(s)."
+            return ('Removed {0} added root certificate(s).' -f $removed.N)
         }
         'UpdateHidden' {
             Invoke-UFStep -Description ("unhide update {0}" -f $Change.Title) -Action {

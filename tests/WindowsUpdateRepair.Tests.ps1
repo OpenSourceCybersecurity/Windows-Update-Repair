@@ -667,6 +667,14 @@ Describe 'Full error coverage' {
     }
 }
 
+Describe 'Pending restart details' {
+    It 'counts files in PendingFileRenameOperations, not half entries' {
+        Get-UFPendingRenameCount -Value @('\??\C:\a.tmp') | Should -Be 1
+        Get-UFPendingRenameCount -Value @('\??\C:\a.tmp', '', '\??\C:\b.tmp', '!\??\C:\c.tmp') | Should -Be 2
+        Get-UFPendingRenameCount -Value @() | Should -Be 0
+    }
+}
+
 Describe 'Static checks over the source' {
     BeforeAll {
         $repo = Split-Path -Parent $PSScriptRoot
@@ -704,6 +712,27 @@ Describe 'Static checks over the source' {
                     foreach ($el in @($c.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] })) {
                         $m = @(@($script:Defs[$n]) + $script:CommonParams | Where-Object { $_ -like ($el.ParameterName + '*') })
                         if ($m.Count -eq 0 -or ($m.Count -gt 1 -and $m -notcontains $el.ParameterName)) { '{0}:{1} {2} -{3}' -f $p[0], $el.Extent.StartLineNumber, $n, $el.ParameterName }
+                    }
+                }
+            })
+        $bad | Should -BeNullOrEmpty
+    }
+    It 'never counts into an outer variable from a step action, which runs in its own scope' {
+        # "$ok++" inside Invoke-UFStep -Action { } changes a copy, so "Re-enabled 0 of 1" was printed after a success.
+        $bad = @(foreach ($p in $script:Parsed) {
+                foreach ($c in $p[1].FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] -and $args[0].GetCommandName() -eq 'Invoke-UFStep' }, $true)) {
+                    foreach ($sb in @($c.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.ScriptBlockExpressionAst] })) {
+                        $local = @($sb.FindAll({ $args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] -and $args[0].Operator -eq 'Equals' -and $args[0].Left -is [System.Management.Automation.Language.VariableExpressionAst] }, $true) |
+                                ForEach-Object { $_.Left.VariablePath.UserPath })
+                        $changes = @($sb.FindAll({
+                                    $n = $args[0]
+                                    ($n -is [System.Management.Automation.Language.UnaryExpressionAst] -and $n.TokenKind -match 'PlusPlus|MinusMinus' -and $n.Child -is [System.Management.Automation.Language.VariableExpressionAst]) -or
+                                    ($n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Operator -ne 'Equals' -and $n.Left -is [System.Management.Automation.Language.VariableExpressionAst])
+                                }, $true))
+                        foreach ($ch in $changes) {
+                            $v = if ($ch -is [System.Management.Automation.Language.UnaryExpressionAst]) { $ch.Child } else { $ch.Left }
+                            if ($v.VariablePath.IsUnqualified -and $local -notcontains $v.VariablePath.UserPath) { '{0}:{1} {2}' -f $p[0], $ch.Extent.StartLineNumber, $ch.Extent.Text }
+                        }
                     }
                 }
             })
