@@ -318,6 +318,7 @@ function Invoke-UFAnalysis {
         $all += @(Test-UFLifecycleFacts -Platform $Facts.Platform)
     }
     if ($p['Upgrade']) { $all += @(Test-UFUpgradeFacts -Indicators $Facts.Upgrade -Platform $(if ($p['Platform']) { $Facts.Platform } else { $null })) }
+    if ($p['Platform']) { $all += @(Test-UFTargetVersionFacts -Policy $Facts.Policy -Platform $Facts.Platform) }
     if ($p['SecureBoot']) { $all += @(Test-UFSecureBootFacts -SecureBoot $Facts.SecureBoot) }
     $all += @(Test-UFDefenderFacts -History $Facts.History -Days $Days)
     if ($p['Memory']) { $all += @(Test-UFMemoryFacts -Memory $Facts.Memory) }

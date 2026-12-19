@@ -212,6 +212,8 @@ function Get-UFPolicyState {
         DeferQualityUpdatesDays  = Get-UFRegistryValue -Path $wu -Name 'DeferQualityUpdatesPeriodInDays'
         DeferFeatureUpdatesDays  = Get-UFRegistryValue -Path $wu -Name 'DeferFeatureUpdatesPeriodInDays'
         TargetReleaseVersion     = Get-UFRegistryValue -Path $wu -Name 'TargetReleaseVersionInfo'
+        TargetReleaseVersionOn   = Get-UFRegistryValue -Path $wu -Name 'TargetReleaseVersion'
+        TargetProductVersion     = Get-UFRegistryValue -Path $wu -Name 'ProductVersion'
         RepairContentServerSource = Get-UFRegistryValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Servicing' -Name 'RepairContentServerSource'
         SusClientId              = Get-UFRegistryValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate' -Name 'SusClientId'
         PauseUpdatesExpiry       = Get-UFRegistryValue -Path 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -Name 'PauseUpdatesExpiryTime'

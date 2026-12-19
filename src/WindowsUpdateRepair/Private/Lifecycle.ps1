@@ -209,3 +209,54 @@ function Test-UFUpgradeFacts {
         }
     }
 }
+
+# ---------------------------------------------------------------- version pinning and deferral policies
+
+function Test-UFTargetVersionFacts {
+    <#
+    .SYNOPSIS
+    Reports policies that hold a machine on a version (TargetReleaseVersion, ProductVersion) or delay updates
+    (deferral days), and calls out a pin to a version that is out of support. Pure, so it is unit-tested.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()] $Policy, [AllowNull()] $Platform, [datetime] $Today = (Get-Date))
+    if (-not $Policy) { return }
+    $isServer = $Platform -and ((Get-UFServicingTrack -EditionId $Platform.EditionId -InstallType ([string] $Platform.InstallType)) -eq 'Server')
+    $pin = [string] $Policy.TargetReleaseVersion
+    $pinOn = ($Policy.TargetReleaseVersionOn -eq 1) -or ($null -eq $Policy.TargetReleaseVersionOn -and $pin)
+    if ($pinOn -and $pin -and -not $isServer) {
+        $track = 'HomePro'
+        if ($Platform) { $track = Get-UFServicingTrack -EditionId $Platform.EditionId -InstallType ([string] $Platform.InstallType) }
+        if ($track -ne 'HomePro' -and $track -ne 'Enterprise') { $track = 'Enterprise' }
+        $row = $script:UFServicingEnd | Where-Object { $_.Version -eq $pin.Trim() } | Select-Object -First 1
+        $product = if ($Policy.TargetProductVersion) { [string] $Policy.TargetProductVersion } else { 'Windows 11' }
+        if ($row) {
+            $end = [datetime]::ParseExact($row[$track], 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+            if ($end -lt $Today.Date) {
+                New-UFFinding -Id 'POLICY-PIN-EOS' -Severity Warning -Category 'Policy' -Title ('Policy pins this PC to {0} {1}, which is out of support' -f $product, $pin) `
+                    -Detail ('"Select the target Feature Update version" (TargetReleaseVersionInfo = {0}) keeps feature updates at a version whose updates ended {1:yyyy-MM-dd}.' -f $pin, $end) `
+                    -Advice @('Change the policy to a supported version (for example 25H2) in Group Policy, Intune or the registry, then scan again.')
+                $pin = $null
+            }
+        }
+        if ($pin) {
+            New-UFFinding -Id 'POLICY-PIN' -Severity Info -Category 'Policy' -Title ('Feature updates are pinned to {0} {1} by policy' -f $product, $pin) `
+                -Detail 'Windows Update will not offer a newer feature update until the policy changes. Monthly updates are not affected.'
+        }
+    }
+    if ($Policy.TargetProductVersion -and [string] $Policy.TargetProductVersion -match '(?i)Windows 10' -and $Platform -and -not $isServer) {
+        New-UFFinding -Id 'POLICY-PIN-WIN10' -Severity Warning -Category 'Policy' -Title 'Policy asks for Windows 10 on a Windows 11 PC' `
+            -Detail ('ProductVersion = "{0}". Windows 11 feature updates are not offered while it is set.' -f $Policy.TargetProductVersion) `
+            -Advice @('Set ProductVersion to "Windows 11" (or remove the target version policy).')
+    }
+    $dq = 0; $df = 0
+    if ($Policy.DeferQualityUpdatesDays) { $dq = [int] $Policy.DeferQualityUpdatesDays }
+    if ($Policy.DeferFeatureUpdatesDays) { $df = [int] $Policy.DeferFeatureUpdatesDays }
+    if ($dq -gt 0) {
+        New-UFFinding -Id 'POLICY-DEFER-QUALITY' -Severity Info -Category 'Policy' -Title ('Monthly updates are deferred {0} days by policy' -f $dq) `
+            -Detail 'The newest cumulative update is offered only after the deferral period, so this PC can look one update behind.'
+    }
+    if ($df -gt 0) {
+        New-UFFinding -Id 'POLICY-DEFER-FEATURE' -Severity Info -Category 'Policy' -Title ('Feature updates are deferred {0} days by policy' -f $df)
+    }
+}

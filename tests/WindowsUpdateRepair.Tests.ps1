@@ -878,3 +878,30 @@ Describe 'Memory and page file' {
         (Get-UFErrorInfo -Code '0x800705AF').Repairs | Should -Contain 'PageFile'
     }
 }
+
+Describe 'Version pinning and deferral policies' {
+    BeforeAll {
+        $script:Pro23 = [pscustomobject]@{ Build = 22631; DisplayVersion = '23H2'; EditionId = 'Professional'; InstallType = 'Client' }
+        $script:Ent24 = [pscustomobject]@{ Build = 26100; DisplayVersion = '24H2'; EditionId = 'Enterprise'; InstallType = 'Client' }
+    }
+    It 'warns about a pin to an out-of-support version' {
+        $f = Test-UFTargetVersionFacts -Policy ([pscustomobject]@{ TargetReleaseVersion = '23H2'; TargetReleaseVersionOn = 1; TargetProductVersion = 'Windows 11' }) -Platform $script:Pro23 -Today ([datetime] '2026-12-19')
+        $f.Id | Should -Be 'POLICY-PIN-EOS'
+        $f.Severity | Should -Be 'Warning'
+    }
+    It 'reports a pin to a supported version as information' {
+        $f = Test-UFTargetVersionFacts -Policy ([pscustomobject]@{ TargetReleaseVersion = '24H2'; TargetReleaseVersionOn = 1; TargetProductVersion = 'Windows 11' }) -Platform $script:Ent24 -Today ([datetime] '2026-12-19')
+        $f.Id | Should -Be 'POLICY-PIN'
+    }
+    It 'ignores a version value whose switch is off' {
+        Test-UFTargetVersionFacts -Policy ([pscustomobject]@{ TargetReleaseVersion = '23H2'; TargetReleaseVersionOn = 0 }) -Platform $script:Pro23 -Today ([datetime] '2026-12-19') | Should -BeNullOrEmpty
+    }
+    It 'flags a Windows 10 product version on Windows 11' {
+        (Test-UFTargetVersionFacts -Policy ([pscustomobject]@{ TargetProductVersion = 'Windows 10' }) -Platform $script:Ent24).Id | Should -Be 'POLICY-PIN-WIN10'
+    }
+    It 'explains deferrals' {
+        $ids = (Test-UFTargetVersionFacts -Policy ([pscustomobject]@{ DeferQualityUpdatesDays = 14; DeferFeatureUpdatesDays = 365 }) -Platform $script:Ent24).Id
+        $ids | Should -Contain 'POLICY-DEFER-QUALITY'
+        $ids | Should -Contain 'POLICY-DEFER-FEATURE'
+    }
+}
