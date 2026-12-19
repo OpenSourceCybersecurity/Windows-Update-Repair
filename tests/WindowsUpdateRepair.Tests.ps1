@@ -205,15 +205,35 @@ Describe 'Repair plan' {
 }
 
 Describe 'Parsers' {
-    It 'parses a WinHTTP proxy' {
-        $t = "Current WinHTTP proxy settings:`r`n`r`n    Proxy Server(s) :  proxy.corp:8080`r`n    Bypass List     :  <local>;*.corp`r`n"
-        $p = ConvertFrom-UFWinHttpProxy -Text $t
+    It 'decodes a WinHTTP proxy from the registry blob (same in every Windows language)' {
+        $enc = [Text.Encoding]::ASCII
+        $proxy = $enc.GetBytes('proxy.corp:8080'); $bypass = $enc.GetBytes('<local>;*.corp')
+        $bytes = @([byte] 0x28, 0, 0, 0, 5, 0, 0, 0, 3, 0, 0, 0) + [BitConverter]::GetBytes([int] $proxy.Length) + $proxy + [BitConverter]::GetBytes([int] $bypass.Length) + $bypass
+        $p = ConvertFrom-UFWinHttpSettings -Bytes ([byte[]] $bytes)
         $p.Direct | Should -BeFalse
         $p.Server | Should -Be 'proxy.corp:8080'
         $p.Bypass | Should -Be '<local>;*.corp'
     }
-    It 'parses direct access' {
-        (ConvertFrom-UFWinHttpProxy -Text "Current WinHTTP proxy settings:`r`n`r`n    Direct access (no proxy server).").Direct | Should -BeTrue
+    It 'decodes direct access from the registry blob' {
+        $bytes = [byte[]] @(0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        (ConvertFrom-UFWinHttpSettings -Bytes $bytes).Direct | Should -BeTrue
+        (ConvertFrom-UFWinHttpSettings -Bytes ([byte[]] @())).Direct | Should -BeTrue
+    }
+    It 'reads WinRE state from ReAgent.xml' {
+        ConvertFrom-UFReAgentXml -Text '<WindowsRE version="2.0"><WinreBCD id="{4d1e2f3a-0000-11ef-9a5b-000d3a1b2c3d}"/></WindowsRE>' | Should -BeTrue
+        ConvertFrom-UFReAgentXml -Text '<WindowsRE version="2.0"><WinreBCD id="{00000000-0000-0000-0000-000000000000}"/></WindowsRE>' | Should -BeFalse
+        ConvertFrom-UFReAgentXml -Text '' | Should -BeNullOrEmpty
+    }
+    It 'reads the SFC outcome from CBS.log [SR] lines' {
+        $since = [datetime] '2026-12-19 01:00:00'
+        $clean = @('2026-12-19 01:05:00, Info                  CSI    00000100 [SR] Verify complete', '2026-12-19 01:05:01, Info                  CSI    00000101 [SR] Repairing 0 components')
+        $fixed = @('2026-12-19 01:05:00, Info                  CSI    00000100 [SR] Repairing corrupted file \??\C:\WINDOWS\System32\x.dll from store')
+        $bad = @('2026-12-19 01:05:00, Info                  CSI    00000100 [SR] Cannot repair member file [l:10]"x.dll" of Foo, version 10.0.26100.1')
+        $old = @('2026-12-18 09:00:00, Info                  CSI    00000100 [SR] Cannot repair member file [l:10]"x.dll"')
+        ConvertFrom-UFSfcCbs -Lines $clean -Since $since | Should -Be 'Clean'
+        ConvertFrom-UFSfcCbs -Lines $fixed -Since $since | Should -Be 'Repaired'
+        ConvertFrom-UFSfcCbs -Lines $bad -Since $since | Should -Be 'Unfixed'
+        ConvertFrom-UFSfcCbs -Lines ($old + $clean) -Since $since | Should -Be 'Clean'
     }
     It 'reads DISM health states' {
         ConvertFrom-UFDismHealth -Text 'No component store corruption detected.' | Should -Be 'Healthy'

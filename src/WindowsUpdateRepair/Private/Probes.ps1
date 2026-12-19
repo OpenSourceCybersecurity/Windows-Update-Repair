@@ -255,25 +255,43 @@ function Test-UFTcp {
 }
 
 function Get-UFWinHttpProxy {
-    [CmdletBinding()]
-    param()
-    $r = Invoke-UFNative -FilePath 'netsh.exe' -ArgumentList @('winhttp', 'show', 'proxy') -TimeoutSec 30
-    ConvertFrom-UFWinHttpProxy -Text $r.Output
-}
-
-function ConvertFrom-UFWinHttpProxy {
     <#
     .SYNOPSIS
-    Parses "netsh winhttp show proxy" output. English output is parsed fully; other languages fall back to Direct detection.
+    Reads the machine-wide WinHTTP proxy from the registry, which reads the same in every Windows language
+    (netsh output is translated). No value means direct access, the Windows default.
     #>
     [CmdletBinding()]
-    param([AllowEmptyString()] [string] $Text)
+    param()
+    $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections'
+    $bin = Get-UFRegistryValue -Path $key -Name 'WinHttpSettings'
+    if ($null -eq $bin) { return [pscustomobject]@{ Direct = $true; Server = $null; Bypass = $null; Raw = $null } }
+    ConvertFrom-UFWinHttpSettings -Bytes ([byte[]] $bin)
+}
+
+function ConvertFrom-UFWinHttpSettings {
+    <#
+    .SYNOPSIS
+    Decodes the WinHttpSettings registry blob: flags at offset 8 (1 direct, 3 proxy), then a length-prefixed
+    proxy string at 12 and a length-prefixed bypass list after it. Pure, so it is unit-tested.
+    #>
+    [CmdletBinding()]
+    param([AllowEmptyCollection()] [byte[]] $Bytes = @())
     $server = $null; $bypass = $null
-    if ($Text -match '(?im)^\s*Proxy Server\(s\)\s*:\s*(.+?)\s*$') { $server = $Matches[1] }
-    if ($Text -match '(?im)^\s*Bypass List\s*:\s*(.+?)\s*$') { $bypass = $Matches[1] }
-    $direct = ($Text -match '(?i)Direct access \(no proxy server\)') -or (-not $server)
+    if ($Bytes.Length -ge 16) {
+        $len = [BitConverter]::ToInt32($Bytes, 12)
+        if ($len -gt 0 -and 16 + $len -le $Bytes.Length) {
+            $server = [Text.Encoding]::ASCII.GetString($Bytes, 16, $len)
+            $at = 16 + $len
+            if ($at + 4 -le $Bytes.Length) {
+                $blen = [BitConverter]::ToInt32($Bytes, $at)
+                if ($blen -gt 0 -and $at + 4 + $blen -le $Bytes.Length) { $bypass = [Text.Encoding]::ASCII.GetString($Bytes, $at + 4, $blen) }
+            }
+        }
+    }
+    $direct = -not $server
+    if ($Bytes.Length -ge 9 -and -not ($Bytes[8] -band 2)) { $direct = $true }
     if ($direct) { $server = $null; $bypass = $null }
-    [pscustomobject]@{ Direct = [bool] $direct; Server = $server; Bypass = $bypass; Raw = $Text }
+    [pscustomobject]@{ Direct = [bool] $direct; Server = $server; Bypass = $bypass; Raw = $null }
 }
 
 function Get-UFNetworkState {
@@ -419,10 +437,26 @@ function Get-UFRecoveryState {
         if ($r.Output -match '(?im)Windows RE status:\s*(\w+)') { $enabled = ($Matches[1] -match '(?i)enabled') }
         $location = $null
         if ($r.Output -match '(?im)Windows RE location:\s*(\S.*)$') { $location = $Matches[1].Trim() }
+        if ($null -eq $enabled) {
+            # reagentc output is translated on non-English Windows; ReAgent.xml is not.
+            $xml = Join-Path $env:windir 'System32\Recovery\ReAgent.xml'
+            if (Test-Path -LiteralPath $xml) { $enabled = ConvertFrom-UFReAgentXml -Text ([IO.File]::ReadAllText($xml)) }
+        }
         [pscustomobject]@{ Available = $true; Enabled = $enabled; Location = $location }
     } catch {
         [pscustomobject]@{ Available = $false; Enabled = $null; Location = $null }
     }
+}
+
+function ConvertFrom-UFReAgentXml {
+    <#
+    .SYNOPSIS
+    WinRE is enabled when ReAgent.xml points at a WinRE boot entry (a non-zero WinreBCD id). Pure, so it is unit-tested.
+    #>
+    [CmdletBinding()]
+    param([AllowEmptyString()] [string] $Text)
+    if ($Text -match '(?i)<WinreBCD\s+id="\{([0-9a-f-]{36})\}"') { return ($Matches[1] -ne '00000000-0000-0000-0000-000000000000') }
+    $null
 }
 
 function Get-UFFacts {

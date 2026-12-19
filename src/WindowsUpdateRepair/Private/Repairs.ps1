@@ -489,15 +489,47 @@ function Repair-UFDismRestore {
 function Repair-UFSfc {
     [CmdletBinding()]
     param([hashtable] $Context)
+    $started = Get-Date
     $r = Invoke-UFStep -Description 'run sfc /scannow' -Action { Invoke-UFNative -FilePath 'sfc.exe' -ArgumentList @('/scannow') -TimeoutSec 5400 -Encoding Unicode }
     if ($script:UFDryRun) { return 'Would scan system files.' }
     $o = $r.Output
-    if ($o -match '(?i)did not find any integrity violations') { return 'No system file problems found.' }
-    if ($o -match '(?i)found corrupt files and successfully repaired') { $Context.RebootNeeded = $true; return 'Corrupt system files found and repaired. Restart recommended.' }
-    if ($o -match '(?i)unable to fix some of them') { throw 'SFC found corrupt files it could not fix. Run DismRestore (with -Source if needed) and then Sfc again. Details: %windir%\Logs\CBS\CBS.log.' }
-    if ($o -match '(?i)could not perform the requested operation') { throw 'SFC could not run. Restart (a repair may be pending) and try again.' }
+    $result = $null
+    if ($o -match '(?i)did not find any integrity violations') { $result = 'Clean' }
+    elseif ($o -match '(?i)found corrupt files and successfully repaired') { $result = 'Repaired' }
+    elseif ($o -match '(?i)unable to fix some of them') { $result = 'Unfixed' }
+    elseif ($o -match '(?i)could not perform the requested operation') { $result = 'NotRun' }
+    else {
+        # SFC's message is translated on non-English Windows; its CBS.log [SR] lines are not.
+        $cbs = Join-Path $env:windir 'Logs\CBS\CBS.log'
+        if (Test-Path -LiteralPath $cbs) { $result = ConvertFrom-UFSfcCbs -Lines (Read-UFFileTail -Path $cbs -MaxBytes 32MB) -Since $started }
+    }
+    switch ($result) {
+        'Clean' { return 'No system file problems found.' }
+        'Repaired' { $Context.RebootNeeded = $true; return 'Corrupt system files found and repaired. Restart recommended.' }
+        'Unfixed' { throw 'SFC found corrupt files it could not fix. Run ManifestRepair (with -Source if needed) and then Sfc again. Details: %windir%\Logs\CBS\CBS.log.' }
+        'NotRun' { throw 'SFC could not run. Restart (a repair may be pending) and try again.' }
+    }
     if ($r.ExitCode -ne 0) { throw ("SFC exited with {0}." -f $r.ExitHex) }
     'SFC finished.'
+}
+
+function ConvertFrom-UFSfcCbs {
+    <#
+    .SYNOPSIS
+    Reads the outcome of an SFC run from its CBS.log [SR] lines, which are English in every Windows language.
+    Returns Clean, Repaired, Unfixed or $null. Pure, so it is unit-tested.
+    #>
+    [CmdletBinding()]
+    param([AllowEmptyCollection()] [string[]] $Lines = @(), [datetime] $Since = [datetime]::MinValue)
+    $sr = @($Lines | Where-Object { $_ -match '\[SR\]' } | Where-Object {
+            $t = ConvertFrom-UFCbsTime -Line $_
+            (-not $t) -or $t -ge $Since.AddSeconds(-5)
+        })
+    if (-not $sr) { return $null }
+    if ($sr -match 'Cannot repair member file|Could not reproject corrupted file|Unable to repair') { return 'Unfixed' }
+    if ($sr -match 'Repairing corrupted file|Repaired file|Repairing [1-9]\d* components') { return 'Repaired' }
+    if ($sr -match 'Verify complete|Repairing 0 components') { return 'Clean' }
+    $null
 }
 
 function Repair-UFComponentCleanup {
