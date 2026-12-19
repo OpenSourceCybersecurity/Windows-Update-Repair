@@ -305,6 +305,81 @@ function Export-UFRegistryKey {
     $file
 }
 
+# Repairs that drive the servicing stack; they wait for other servicing work to finish first.
+$script:UFServicingRepairs = @('DismRestore', 'ManifestRepair', 'Sfc', 'ComponentCleanup', 'InPlaceRepair', 'CatalogInstall')
+
+function Get-UFServicingSnapshot {
+    <#
+    .SYNOPSIS
+    What else is using the servicing stack right now: other DISM, update or setup processes, a Windows Installer
+    transaction, and how much CPU the servicing worker (TiWorker) used over a short sample.
+    #>
+    [CmdletBinding()]
+    param([int] $SampleSeconds = 8)
+    $names = 'dism', 'DismHost', 'wusa', 'SetupHost', 'TiWorker'
+    $procs = @(Get-Process -Name $names -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID })
+    $tiCpu = 0.0
+    $ti = @($procs | Where-Object { $_.ProcessName -eq 'TiWorker' })
+    if ($ti) {
+        $before = ($ti | ForEach-Object { try { $_.TotalProcessorTime.TotalSeconds } catch { 0 } } | Measure-Object -Sum).Sum
+        Start-Sleep -Seconds $SampleSeconds
+        $after = (@(Get-Process -Name TiWorker -ErrorAction SilentlyContinue) | ForEach-Object { try { $_.TotalProcessorTime.TotalSeconds } catch { 0 } } | Measure-Object -Sum).Sum
+        $tiCpu = [math]::Max(0, $after - $before)
+    }
+    [pscustomobject]@{
+        Processes        = @($procs | ForEach-Object { $_.ProcessName } | Sort-Object -Unique)
+        TiWorkerCpu      = $tiCpu
+        SampleSeconds    = $SampleSeconds
+        InstallerRunning = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\InProgress')
+    }
+}
+
+function Test-UFServicingBusy {
+    <#
+    .SYNOPSIS
+    Turns a servicing snapshot into the reasons servicing is busy (empty when idle). An idle TiWorker that is
+    merely still loaded does not count. Pure, so it is unit-tested.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Snapshot)
+    $why = @()
+    foreach ($p in @($Snapshot.Processes)) {
+        switch ($p) {
+            'dism' { $why += 'another DISM is running' }
+            'DismHost' { $why += 'another DISM is running' }
+            'wusa' { $why += 'an update package is being installed (wusa)' }
+            'SetupHost' { $why += 'a Windows feature update or repair install is running' }
+        }
+    }
+    if ($Snapshot.TiWorkerCpu -ge [math]::Max(1, $Snapshot.SampleSeconds * 0.15)) { $why += 'Windows is installing or servicing updates (TiWorker is busy)' }
+    if ($Snapshot.InstallerRunning) { $why += 'a Windows Installer (MSI) install is in progress' }
+    @($why | Select-Object -Unique)
+}
+
+function Wait-UFServicingIdle {
+    <#
+    .SYNOPSIS
+    Waits (up to -TimeoutMinutes) until nothing else is using the servicing stack, so repairs do not collide
+    with an update that is installing. Throws if it stays busy.
+    #>
+    [CmdletBinding()]
+    param([int] $TimeoutMinutes = 30)
+    $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+    $told = $false
+    while ($true) {
+        $why = @(Test-UFServicingBusy -Snapshot (Get-UFServicingSnapshot))
+        if (-not $why) {
+            if ($told) { Write-UFLog -Level Ok -Message 'Servicing is idle now; continuing.' }
+            return
+        }
+        if ((Get-Date) -gt $deadline) {
+            throw ("Servicing stayed busy for {0} minutes ({1}). Let it finish or restart, then run again." -f $TimeoutMinutes, ($why -join '; '))
+        }
+        if (-not $told) { Write-UFLog -Level Info -Message ("Waiting for other servicing work to finish: {0}." -f ($why -join '; ')); $told = $true }
+        Start-Sleep -Seconds 20
+    }
+}
+
 function Invoke-UFDism {
     [CmdletBinding()]
     param([Parameter(Mandatory)] [string[]] $Arguments, [int] $TimeoutSec = 7200)

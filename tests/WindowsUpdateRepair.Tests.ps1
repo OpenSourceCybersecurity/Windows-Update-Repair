@@ -204,6 +204,20 @@ Describe 'Repair plan' {
     }
 }
 
+Describe 'Servicing busy check' {
+    It 'is idle when TiWorker is only loaded' {
+        @(Test-UFServicingBusy -Snapshot ([pscustomobject]@{ Processes = @('TiWorker'); TiWorkerCpu = 0.2; SampleSeconds = 8; InstallerRunning = $false })).Count | Should -Be 0
+    }
+    It 'waits for a busy TiWorker, another DISM, a feature update or an MSI install' {
+        $why = Test-UFServicingBusy -Snapshot ([pscustomobject]@{ Processes = @('TiWorker', 'DismHost', 'dism', 'SetupHost'); TiWorkerCpu = 6; SampleSeconds = 8; InstallerRunning = $true })
+        $why | Should -Contain 'another DISM is running'
+        $why | Should -Contain 'Windows is installing or servicing updates (TiWorker is busy)'
+        $why | Should -Contain 'a Windows feature update or repair install is running'
+        $why | Should -Contain 'a Windows Installer (MSI) install is in progress'
+        @($why).Count | Should -Be 4
+    }
+}
+
 Describe 'Parsers' {
     It 'decodes a WinHTTP proxy from the registry blob (same in every Windows language)' {
         $enc = [Text.Encoding]::ASCII

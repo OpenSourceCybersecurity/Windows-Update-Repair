@@ -116,6 +116,7 @@ function Repair-WindowsUpdate {
                 Write-UFLog -Level Step -Message ("{0} ({1})" -f $r.Name, $r.Id)
                 $status = 'Done'; $msg = ''
                 try {
+                    if (-not $DryRun -and $script:UFServicingRepairs -contains $r.Id) { Wait-UFServicingIdle }
                     $msg = [string] (Invoke-UFRepairById -Id $r.Id -Context $context | Select-Object -Last 1)
                     if ($DryRun) { $status = 'DryRun' }
                     Write-UFLog -Level Ok -Message $msg
