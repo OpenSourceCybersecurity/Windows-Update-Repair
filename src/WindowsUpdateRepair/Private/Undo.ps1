@@ -143,6 +143,10 @@ function Invoke-UFUndoChange {
             Invoke-UFStep -Description ("restore {0} from the backup" -f $Change.Path) -Action { Copy-Item -LiteralPath $Change.Backup -Destination $Change.Path -Force -ErrorAction Stop }
             return "Restored $($Change.Path)."
         }
+        'FirewallRuleDisabled' {
+            Invoke-UFStep -Description ("turn firewall rule '{0}' back on" -f $Change.DisplayName) -Action { Enable-NetFirewallRule -Name $Change.Name -ErrorAction Stop }
+            return "Turned firewall rule '$($Change.DisplayName)' back on."
+        }
         'TaskEnabled' {
             Invoke-UFStep -Description ("disable task {0}{1} again" -f $Change.Path, $Change.Name) -Action { Disable-ScheduledTask -TaskPath $Change.Path -TaskName $Change.Name -ErrorAction Stop | Out-Null }
             return "Disabled $($Change.Path)$($Change.Name) again."

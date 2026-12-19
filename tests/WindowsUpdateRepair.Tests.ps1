@@ -4,7 +4,7 @@
 BeforeAll {
     $root = Join-Path (Split-Path -Parent $PSScriptRoot) 'src/WindowsUpdateRepair'
     $script:UFVersion = 'test'
-    foreach ($f in 'Core', 'Platform', 'ErrorCodes', 'ErrorNames', 'Probes', 'Cbs', 'Source', 'Analyzers', 'Repairs', 'AdvancedRepairs', 'Undo', 'Report') {
+    foreach ($f in 'Core', 'Platform', 'ErrorCodes', 'ErrorNames', 'Probes', 'Cbs', 'Source', 'Analyzers', 'Repairs', 'AdvancedRepairs', 'Blockers', 'Undo', 'Report') {
         . (Join-Path $root "Private/$f.ps1")
     }
     . (Join-Path $root 'Public/Public.ps1')
@@ -201,6 +201,50 @@ Describe 'Repair plan' {
     }
     It 'has an implementation for every repair' {
         foreach ($r in Get-UFRepairCatalog) { Get-Command -Name ('Repair-UF' + $r.Id) -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty -Because $r.Id }
+    }
+}
+
+Describe 'Update blockers' {
+    It 'flags hijacked update programs and offers to remove them, but only reports pop-up blocks' {
+        $ifeo = @(
+            [pscustomobject]@{ Exe = 'UsoClient.exe'; Key = 'HKLM\x\UsoClient.exe'; Debugger = 'C:\Windows\System32\systray.exe'; Core = $true }
+            [pscustomobject]@{ Exe = 'MusNotification.exe'; Key = 'HKLM\x\MusNotification.exe'; Debugger = 'cmd /c exit'; Core = $false }
+        )
+        $f = Invoke-UFAnalysis -Facts (New-TestFacts @{ Ifeo = $ifeo })
+        ($f | Where-Object Id -EQ 'IFEO-HIJACK').Recommends | Should -Contain 'IfeoCleanup'
+        ($f | Where-Object Id -EQ 'IFEO-HIJACK').Severity | Should -Be 'Critical'
+        ($f | Where-Object Id -EQ 'IFEO-NOTIFY').Severity | Should -Be 'Info'
+    }
+    It 'recognises firewall rules that block Windows Update' {
+        Test-UFFirewallRuleBlocksUpdates -Rule ([pscustomobject]@{ Name = 'r1'; DisplayName = 'Block svchost'; Program = '%SystemRoot%\System32\svchost.exe'; Service = 'Any' }) | Should -BeTrue
+        Test-UFFirewallRuleBlocksUpdates -Rule ([pscustomobject]@{ Name = 'r2'; DisplayName = 'x'; Program = 'Any'; Service = 'wuauserv' }) | Should -BeTrue
+        Test-UFFirewallRuleBlocksUpdates -Rule ([pscustomobject]@{ Name = 'r3'; DisplayName = 'x'; Program = 'C:\Windows\System32\UsoClient.exe'; Service = '' }) | Should -BeTrue
+        Test-UFFirewallRuleBlocksUpdates -Rule ([pscustomobject]@{ Name = 'r4'; DisplayName = 'Block Windows Update (privacy tool)'; Program = 'Any'; Service = 'Any' }) | Should -BeTrue
+        Test-UFFirewallRuleBlocksUpdates -Rule ([pscustomobject]@{ Name = 'r5'; DisplayName = 'Block game telemetry'; Program = 'C:\Games\x.exe'; Service = '' }) | Should -BeFalse
+        Test-UFFirewallRuleBlocksUpdates -Rule ([pscustomobject]@{ Name = 'r6'; DisplayName = 'Block print spooler'; Program = '%SystemRoot%\System32\svchost.exe'; Service = 'Spooler' }) | Should -BeFalse
+    }
+    It 'only offers to change local firewall rules, not Group Policy ones' {
+        $gpo = @([pscustomobject]@{ Name = 'g'; DisplayName = 'Block WU'; Program = 'Any'; Service = 'wuauserv'; Source = 'GroupPolicy' })
+        $f = Invoke-UFAnalysis -Facts (New-TestFacts @{ Firewall = $gpo }) | Where-Object Id -EQ 'FIREWALL-BLOCK'
+        $f.Severity | Should -Be 'Critical'
+        $f.Recommends | Should -BeNullOrEmpty
+        $local = @([pscustomobject]@{ Name = 'l'; DisplayName = 'Block WU'; Program = 'Any'; Service = 'wuauserv'; Source = 'Local' })
+        (Invoke-UFAnalysis -Facts (New-TestFacts @{ Firewall = $local }) | Where-Object Id -EQ 'FIREWALL-BLOCK').Recommends | Should -Contain 'FirewallRules'
+    }
+    It 'warns about a metered connection unless metered downloads are allowed' {
+        (Invoke-UFAnalysis -Facts (New-TestFacts @{ Metered = [pscustomobject]@{ CostType = 'Fixed'; Profile = 'Phone'; AllowMetered = $null } }) | Where-Object Id -EQ 'NET-METERED').Severity | Should -Be 'Warning'
+        (Invoke-UFAnalysis -Facts (New-TestFacts @{ Metered = [pscustomobject]@{ CostType = 'Fixed'; Profile = 'Phone'; AllowMetered = 1 } }) | Where-Object Id -EQ 'NET-METERED').Severity | Should -Be 'Info'
+        Invoke-UFAnalysis -Facts (New-TestFacts @{ Metered = [pscustomobject]@{ CostType = 'Unrestricted'; Profile = 'Office'; AllowMetered = $null } }) | Where-Object Id -EQ 'NET-METERED' | Should -BeNullOrEmpty
+    }
+    It 'spots update servers that a DNS filter answers with 0.0.0.0' {
+        $net = [pscustomobject]@{ Endpoints = @(
+                [pscustomobject]@{ Host = 'sls.update.microsoft.com'; Port = 443; Tcp = $false; Purpose = 'Service locator'; Error = 'TCP: refused'; Addresses = @('0.0.0.0') }
+                [pscustomobject]@{ Host = 'download.windowsupdate.com'; Port = 443; Tcp = $true; Purpose = 'Downloads'; Error = $null; Addresses = @('13.107.4.50') }
+            ); WinHttpProxy = [pscustomobject]@{ Direct = $true; Server = $null; Bypass = $null }
+        }
+        $f = Invoke-UFAnalysis -Facts (New-TestFacts @{ Network = $net })
+        ($f | Where-Object Id -EQ 'NET-DNS-BLOCKED').Evidence | Should -Be 'sls.update.microsoft.com -> 0.0.0.0'
+        $f | Where-Object Id -EQ 'NET-OK' | Should -BeNullOrEmpty
     }
 }
 

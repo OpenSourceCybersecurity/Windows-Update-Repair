@@ -487,6 +487,9 @@ function Get-UFFacts {
         ServiceReg = { @(Get-UFServiceRegistryState) }
         BootPart   = { Get-UFBootPartitionState }
         Setup      = { Get-UFSetupState }
+        Ifeo       = { @(Get-UFIfeoState) }
+        Firewall   = { @(Get-UFFirewallBlockState) }
+        Metered    = { Get-UFMeteredState }
     }
     foreach ($name in $steps.Keys) {
         Write-UFLog -Level Step -Message ("Checking {0}" -f $name.ToLowerInvariant())

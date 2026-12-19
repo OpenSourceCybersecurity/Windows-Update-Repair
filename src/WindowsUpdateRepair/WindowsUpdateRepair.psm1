@@ -13,6 +13,7 @@ $script:UFSourceFiles = @(
     'Private/Analyzers.ps1'
     'Private/Repairs.ps1'
     'Private/AdvancedRepairs.ps1'
+    'Private/Blockers.ps1'
     'Private/Undo.ps1'
     'Private/Report.ps1'
     'Public/Public.ps1'

@@ -209,7 +209,15 @@ function Test-UFNetworkFacts {
             -Advice @('Allow this host through the firewall and proxy. See the Windows Update endpoint list.') `
             -Reference 'https://learn.microsoft.com/windows/privacy/manage-windows-11-endpoints'
     }
-    if ($Network.Endpoints -and -not $failed) {
+    # A DNS filter (Pi-hole, AdGuard, a router or a security product) or the hosts file answering 0.0.0.0 or loopback.
+    $sinkholed = @($Network.Endpoints | Where-Object { $_.Addresses -and -not @($_.Addresses | Where-Object { $_ -notmatch '^(0\.0\.0\.0|127\.|::1?$|0:0:0:0:0:0:0:[01]$)' }) })
+    if ($sinkholed) {
+        New-UFFinding -Id 'NET-DNS-BLOCKED' -Severity Critical -Category 'Network' -Title 'Update servers resolve to a blocked address' `
+            -Detail 'Name lookups for Microsoft update servers return 0.0.0.0 or a loopback address, which is how DNS filters and hosts-file blockers stop Windows Update.' `
+            -Evidence @($sinkholed | ForEach-Object { "{0} -> {1}" -f $_.Host, ($_.Addresses -join ', ') }) `
+            -Advice @('If the hosts file check also flags these hosts, the HostsFile repair fixes it. Otherwise allow these hosts in your DNS filter (Pi-hole, AdGuard, router, or security product).')
+    }
+    if ($Network.Endpoints -and -not $failed -and -not $sinkholed) {
         New-UFFinding -Id 'NET-OK' -Severity OK -Category 'Network' -Title 'Update servers are reachable'
     }
     if ($Network.WinHttpProxy -and -not $Network.WinHttpProxy.Direct) {
@@ -310,6 +318,9 @@ function Invoke-UFAnalysis {
     if ($p['Packages']) { $all += @(Test-UFPackageFacts -Packages $Facts.Packages -Reboot $Facts.Reboot) }
     if ($p['Hosts']) { $all += @(Test-UFHostsFacts -Hosts $Facts.Hosts) }
     if ($p['Tls']) { $all += @(Test-UFTlsFacts -Tls $Facts.Tls) }
+    if ($p['Ifeo']) { $all += @(Test-UFIfeoFacts -Ifeo $Facts.Ifeo) }
+    if ($p['Firewall']) { $all += @(Test-UFFirewallFacts -Rules $Facts.Firewall) }
+    if ($p['Metered']) { $all += @(Test-UFMeteredFacts -Metered $Facts.Metered) }
     if ($p['Tasks']) { $all += @(Test-UFTaskFacts -Tasks $Facts.Tasks) }
     if ($p['ServiceReg']) { $all += @(Test-UFServiceRegFacts -ServiceReg $Facts.ServiceReg) }
     if ($p['BootPart']) { $all += @(Test-UFBootPartFacts -BootPart $Facts.BootPart) }

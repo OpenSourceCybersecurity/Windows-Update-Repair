@@ -118,6 +118,28 @@ jobs:
           ./WindowsUpdateRepair.ps1 -Undo -Yes
           if (-not (Test-Path -LiteralPath $marker)) { throw 'Undo did not restore SoftwareDistribution' }
           Write-Host 'Reset and undo round trip OK'
+      - name: Update blockers, removed then put back by undo
+        run: |
+          $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\UsoClient.exe'
+          New-Item -Path $ifeo -Force | Out-Null
+          New-ItemProperty -Path $ifeo -Name Debugger -Value 'C:\Windows\System32\systray.exe' -Force | Out-Null
+          New-NetFirewallRule -Name 'WUR-CI-Block' -DisplayName 'WUR CI block wuauserv' -Direction Outbound -Action Block -Service wuauserv | Out-Null
+          try {
+              ./WindowsUpdateRepair.ps1 -ShowOk -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/blockers-diagnose"
+              $global:LASTEXITCODE = 0   # the verdict is Broken (exit 1) by design here
+              $d = Get-ChildItem "$env:RUNNER_TEMP/reports/blockers-diagnose" -Filter *.json | Select-Object -First 1 | Get-Content -Raw | ConvertFrom-Json
+              foreach ($id in 'IFEO-HIJACK', 'FIREWALL-BLOCK') { if (-not ($d.Findings | Where-Object Id -eq $id)) { throw "Diagnosis missed $id" } }
+              ./WindowsUpdateRepair.ps1 -Fix -Only IfeoCleanup,FirewallRules -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/blockers"
+              if ((Get-ItemProperty -Path $ifeo -ErrorAction SilentlyContinue).Debugger) { throw 'The IFEO hijack is still there' }
+              if ((Get-NetFirewallRule -Name 'WUR-CI-Block').Enabled -ne 'False') { throw 'The firewall rule is still enabled' }
+              ./WindowsUpdateRepair.ps1 -Undo -Yes
+              if ((Get-ItemProperty -Path $ifeo).Debugger -ne 'C:\Windows\System32\systray.exe') { throw 'Undo did not restore the IFEO value' }
+              if ((Get-NetFirewallRule -Name 'WUR-CI-Block').Enabled -ne 'True') { throw 'Undo did not re-enable the firewall rule' }
+              Write-Host 'Blocker repair and undo round trip OK'
+          } finally {
+              Remove-Item -Path $ifeo -Recurse -Force -ErrorAction SilentlyContinue
+              Remove-NetFirewallRule -Name 'WUR-CI-Block' -ErrorAction SilentlyContinue
+          }
       - name: Collect run folders
         if: always()
         run: |
