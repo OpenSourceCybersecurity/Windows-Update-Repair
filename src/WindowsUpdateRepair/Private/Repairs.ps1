@@ -190,17 +190,103 @@ function Rename-UFFolderAside {
     <#
     .SYNOPSIS
     Renames a folder to <name>.bak-<runid> and records it for undo.
+    .DESCRIPTION
+    Update folders are often held open for a few seconds after their services stop (worker processes exit late, or a
+    trigger restarts a service). The rename is retried with the services stopped again between tries. If the folder
+    itself stays locked, its contents are moved into the backup folder instead, which resets the cache just the same.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)] [string] $Path, [Parameter(Mandatory)] [string] $RepairId)
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [string] $RepairId,
+        [string[]] $Services = @(),
+        [int] $Attempts = 6
+    )
     if (-not (Test-Path -LiteralPath $Path)) { Write-UFLog -Level Info -Message "$Path does not exist; nothing to rename."; return }
     $leaf = Split-Path -Leaf $Path
     $newName = "{0}.bak-{1}" -f $leaf, $script:UFState.RunId
     $parent = Split-Path -Parent $Path
+    $backup = Join-Path $parent $newName
     Invoke-UFStep -Description ("rename {0} to {1}" -f $Path, $newName) -Action {
-        Rename-Item -LiteralPath $Path -NewName $newName -ErrorAction Stop
-        Add-UFChange -Type 'FolderRename' -RepairId $RepairId -Data @{ Original = $Path; Backup = (Join-Path $parent $newName) }
-        Write-UFLog -Level Ok -Message ("Renamed {0} to {1}" -f $Path, $newName)
+        $lastError = $null
+        for ($i = 1; $i -le $Attempts; $i++) {
+            try {
+                Rename-Item -LiteralPath $Path -NewName $newName -ErrorAction Stop
+                Add-UFChange -Type 'FolderRename' -RepairId $RepairId -Data @{ Original = $Path; Backup = $backup; Services = $Services }
+                Write-UFLog -Level Ok -Message ("Renamed {0} to {1}" -f $Path, $newName)
+                return
+            } catch {
+                $lastError = $_.Exception.Message
+                Write-UFLog -Level Debug -Message ("Rename attempt {0} of {1} failed: {2}" -f $i, $Attempts, $lastError)
+                foreach ($s in $Services) { try { [void] (Stop-UFService -Name $s -TimeoutSec 20) } catch { Write-UFLog -Level Debug -Message "$_" } }
+                Start-Sleep -Seconds ([math]::Min(2 * $i, 6))
+            }
+        }
+        Write-UFLog -Level Info -Message ("{0} stays locked ({1}). Moving its contents aside instead." -f $Path, $lastError)
+        Write-UFLog -Level Debug -Message ("Lock context: {0}" -f (Get-UFLockContext))
+        New-Item -ItemType Directory -Path $backup -Force | Out-Null
+        Add-UFChange -Type 'FolderMove' -RepairId $RepairId -Data @{ Original = $Path; Backup = $backup; Services = $Services }
+        $moved = 0
+        $stuck = @()
+        foreach ($child in @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)) {
+            try {
+                Move-Item -LiteralPath $child.FullName -Destination $backup -Force -ErrorAction Stop
+                $moved++
+            } catch {
+                $stuck += $child.Name
+            }
+        }
+        if ($stuck) {
+            if ($moved -eq 0) { throw ("Could not reset {0}: it and everything in it are locked ({1}). Restart the computer and run again." -f $Path, $lastError) }
+            Write-UFLog -Level Warn -Message ("Moved {0} item(s) from {1}; still locked: {2}" -f $moved, $Path, ($stuck -join ', '))
+        } else {
+            Write-UFLog -Level Ok -Message ("Moved the contents of {0} to {1}" -f $Path, $newName)
+        }
+    }
+}
+
+function Get-UFLockContext {
+    <#
+    .SYNOPSIS
+    Describes which update services and worker processes are running, to explain a locked folder in the log.
+    #>
+    [CmdletBinding()]
+    param()
+    $svc = @(Get-Service -Name wuauserv, BITS, CryptSvc, UsoSvc, DoSvc, TrustedInstaller, WaaSMedicSvc -ErrorAction SilentlyContinue |
+            Where-Object { $_.Status -ne 'Stopped' } | ForEach-Object { "$($_.Name)=$($_.Status)" })
+    $proc = @(Get-Process -Name MoUsoCoreWorker, TiWorker, WaaSMedicAgent, UsoClient, wuauclt, SIHClient -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)#$($_.Id)" })
+    "services: {0}; processes: {1}" -f ($(if ($svc) { $svc -join ', ' } else { 'none' })), ($(if ($proc) { $proc -join ', ' } else { 'none' }))
+}
+
+function Suspend-UFServiceStart {
+    <#
+    .SYNOPSIS
+    Disables services for the length of a reset so triggers can't restart them mid-way. Returns what to restore.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string[]] $Name, [Parameter(Mandatory)] [string] $RepairId)
+    $saved = @()
+    foreach ($n in $Name) {
+        $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$n"
+        $start = Get-UFRegistryValue -Path $key -Name 'Start'
+        if ($null -eq $start -or $start -eq 4) { continue }
+        Invoke-UFStep -Description "hold $n disabled during the reset" -Action {
+            Add-UFChange -Type 'ServiceStart' -RepairId $RepairId -Data @{ Name = $n; Start = $start; DelayedAutostart = (Get-UFRegistryValue -Path $key -Name 'DelayedAutostart') }
+            Set-ItemProperty -LiteralPath $key -Name 'Start' -Value 4 -Type DWord -ErrorAction Stop
+        }
+        $saved += [pscustomobject]@{ Name = $n; Key = $key; Start = $start }
+    }
+    $saved
+}
+
+function Resume-UFServiceStart {
+    [CmdletBinding()]
+    param([AllowEmptyCollection()] [object[]] $Saved = @())
+    foreach ($s in $Saved) {
+        Invoke-UFStep -Description ("restore {0} start value {1}" -f $s.Name, $s.Start) -Action {
+            try { Set-ItemProperty -LiteralPath $s.Key -Name 'Start' -Value ([int] $s.Start) -Type DWord -ErrorAction Stop }
+            catch { Write-UFLog -Level Error -Message ("Could not restore the start mode of {0}: {1}. Run Undo-WindowsUpdateRepair to fix it." -f $s.Name, $_.Exception.Message) }
+        }
     }
 }
 
@@ -307,7 +393,7 @@ function Repair-UFBitsQueue {
             Invoke-UFStep -Description ("move {0} BITS queue file(s) from {1} to the run backup" -f $files.Count, $dir) -Action {
                 New-Item -ItemType Directory -Path $dest -Force | Out-Null
                 foreach ($f in $files) { Move-Item -LiteralPath $f.FullName -Destination $dest -Force -ErrorAction Stop }
-                Add-UFChange -Type 'FolderMove' -RepairId 'BitsQueue' -Data @{ Original = $dir; Backup = $dest; Service = 'BITS' }
+                Add-UFChange -Type 'FolderMove' -RepairId 'BitsQueue' -Data @{ Original = $dir; Backup = $dest; Services = @('BITS') }
             }
         }
     }
@@ -318,17 +404,22 @@ function Repair-UFBitsQueue {
 function Repair-UFResetComponents {
     [CmdletBinding()]
     param([hashtable] $Context)
-    # Helpers first, best effort: some builds refuse to stop them, and they don't hold the folders we rename.
+    $core = @('wuauserv', 'BITS', 'CryptSvc')
+    # Helpers first, best effort: some builds refuse to stop them, and they don't own the folders we rename.
     foreach ($s in @('UsoSvc', 'DoSvc', 'msiserver')) {
         try { [void] (Stop-UFService -Name $s -TimeoutSec 30) } catch { Write-UFLog -Level Info -Message ("{0} did not stop; continuing." -f $s) }
     }
+    $held = @()
     try {
-        foreach ($s in @('wuauserv', 'BITS', 'CryptSvc')) { [void] (Stop-UFService -Name $s) }
-        Rename-UFFolderAside -Path (Join-Path $env:windir 'SoftwareDistribution') -RepairId 'ResetComponents'
-        Rename-UFFolderAside -Path (Join-Path $env:windir 'System32\catroot2') -RepairId 'ResetComponents'
+        # Triggers restart Windows Update and BITS within seconds; hold them disabled until the folders are swapped.
+        $held = @(Suspend-UFServiceStart -Name @('wuauserv', 'BITS') -RepairId 'ResetComponents')
+        foreach ($s in $core) { [void] (Stop-UFService -Name $s) }
+        Rename-UFFolderAside -Path (Join-Path $env:windir 'SoftwareDistribution') -RepairId 'ResetComponents' -Services @('wuauserv', 'BITS', 'UsoSvc', 'DoSvc')
+        Rename-UFFolderAside -Path (Join-Path $env:windir 'System32\catroot2') -RepairId 'ResetComponents' -Services @('CryptSvc')
         [void] (Repair-UFBitsQueue -Context $Context -LeaveStopped)
     } finally {
-        # Always bring services back, even if a rename failed.
+        Resume-UFServiceStart -Saved $held
+        # Always bring services back, even if a step failed.
         foreach ($s in @('CryptSvc', 'BITS', 'wuauserv', 'UsoSvc', 'DoSvc')) { Start-UFService -Name $s }
     }
     'Update cache and catalog database reset (old copies kept for undo).'

@@ -18,7 +18,9 @@ function Test-UFServiceFacts {
             continue
         }
         if ($s.StartMode -eq 'Disabled') {
-            $sev = 'Warning'
+            # Unmanaged optional services (Medic) can't be changed by this tool and updates work without them.
+            $sev = 'Info'
+            if ($s.Managed) { $sev = 'Warning' }
             if ($s.Required) { $sev = 'Critical' }
             $rec = @()
             $adv = @()

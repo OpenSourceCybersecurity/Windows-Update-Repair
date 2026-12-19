@@ -90,6 +90,13 @@ Describe 'Analysis' {
         Get-UFVerdict -Findings $findings | Should -Be 'Broken'
         (Get-UFRepairPlan -Findings $findings).Selected.Id | Should -Contain 'Services'
     }
+    It 'treats a disabled Medic service as information only' {
+        $svc = @([pscustomobject]@{ Name = 'WaaSMedicSvc'; Display = 'Windows Update Medic Service'; Exists = $true; StartMode = 'Disabled'; State = 'Stopped'; Expected = @('Manual', 'Auto'); Default = 'Manual'; Required = $false; Managed = $false })
+        $findings = Invoke-UFAnalysis -Facts (New-TestFacts @{ Services = $svc })
+        ($findings | Where-Object Id -EQ 'SVC-DISABLED-WaaSMedicSvc').Severity | Should -Be 'Info'
+        Get-UFVerdict -Findings $findings | Should -Be 'Healthy'
+        (Get-UFRepairPlan -Findings $findings).Selected | Should -BeNullOrEmpty
+    }
     It 'turns failed history entries into error findings with repairs' {
         $hist = [pscustomobject]@{ Available = $true; Items = @(
                 [pscustomobject]@{ Date = (Get-Date).AddDays(-1); Title = '2026-12 Cumulative Update (KB5050000)'; Result = 'Failed'; HResult = '0x80073712'; Kb = 'KB5050000' }

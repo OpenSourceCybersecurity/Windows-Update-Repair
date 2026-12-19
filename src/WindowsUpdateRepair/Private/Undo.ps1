@@ -19,34 +19,89 @@ function Get-UFRunList {
     }
 }
 
+function Get-UFChangeServices {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Change, [string[]] $Default = @())
+    if ($Change.PSObject.Properties['Services'] -and $Change.Services) { return @($Change.Services) }
+    if ($Change.PSObject.Properties['Service'] -and $Change.Service) { return @($Change.Service) }
+    $Default
+}
+
+function Invoke-UFRetry {
+    <#
+    .SYNOPSIS
+    Runs a file operation, retrying while update services or their workers still hold the files.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [scriptblock] $Action, [string[]] $Services = @(), [int] $Attempts = 6)
+    for ($i = 1; $i -le $Attempts; $i++) {
+        try { & $Action; return } catch {
+            if ($i -eq $Attempts) { throw }
+            Write-UFLog -Level Debug -Message ("Attempt {0} failed: {1}" -f $i, $_.Exception.Message)
+            foreach ($s in $Services) { try { [void] (Stop-UFService -Name $s -TimeoutSec 20) } catch { Write-UFLog -Level Debug -Message "$_" } }
+            Start-Sleep -Seconds ([math]::Min(2 * $i, 6))
+        }
+    }
+}
+
+function Invoke-UFWithServicesHeld {
+    <#
+    .SYNOPSIS
+    Holds services disabled and stopped while an action runs, then restores their start values and starts them.
+    #>
+    [CmdletBinding()]
+    param([AllowEmptyCollection()] [string[]] $Name = @(), [Parameter(Mandatory)] [scriptblock] $Action)
+    $saved = @()
+    try {
+        foreach ($n in $Name) {
+            $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$n"
+            $start = Get-UFRegistryValue -Path $key -Name 'Start'
+            if ($null -ne $start -and $start -ne 4 -and -not $script:UFDryRun) {
+                Set-ItemProperty -LiteralPath $key -Name 'Start' -Value 4 -Type DWord -ErrorAction SilentlyContinue
+                $saved += [pscustomobject]@{ Name = $n; Key = $key; Start = $start }
+            }
+            try { [void] (Stop-UFService -Name $n) } catch { Write-UFLog -Level Info -Message "$n did not stop; continuing." }
+        }
+        & $Action
+    } finally {
+        Resume-UFServiceStart -Saved $saved
+        foreach ($n in $Name) { Start-UFService -Name $n }
+    }
+}
+
 function Invoke-UFUndoChange {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Change)
     switch ($Change.Type) {
         'FolderRename' {
             if (-not (Test-Path -LiteralPath $Change.Backup)) { return "Backup $($Change.Backup) is gone; skipped." }
-            foreach ($s in @('wuauserv', 'BITS', 'CryptSvc')) { [void] (Stop-UFService -Name $s) }
-            try {
+            $svcs = Get-UFChangeServices -Change $Change -Default @('wuauserv', 'BITS', 'CryptSvc')
+            Invoke-UFWithServicesHeld -Name $svcs -Action {
                 if (Test-Path -LiteralPath $Change.Original) {
                     $aside = "{0}.undo-{1}" -f (Split-Path -Leaf $Change.Original), (Get-Date).ToString('yyyyMMddHHmmss')
-                    Invoke-UFStep -Description ("rename the current {0} to {1}" -f $Change.Original, $aside) -Action { Rename-Item -LiteralPath $Change.Original -NewName $aside -ErrorAction Stop }
+                    Invoke-UFStep -Description ("rename the current {0} to {1}" -f $Change.Original, $aside) -Action {
+                        Invoke-UFRetry -Services $svcs -Action { Rename-Item -LiteralPath $Change.Original -NewName $aside -ErrorAction Stop }
+                    }
                 }
-                Invoke-UFStep -Description ("restore {0} from {1}" -f $Change.Original, $Change.Backup) -Action { Rename-Item -LiteralPath $Change.Backup -NewName (Split-Path -Leaf $Change.Original) -ErrorAction Stop }
-            } finally {
-                foreach ($s in @('CryptSvc', 'BITS', 'wuauserv', 'UsoSvc', 'DoSvc')) { Start-UFService -Name $s }
+                Invoke-UFStep -Description ("restore {0} from {1}" -f $Change.Original, $Change.Backup) -Action {
+                    Invoke-UFRetry -Services $svcs -Action { Rename-Item -LiteralPath $Change.Backup -NewName (Split-Path -Leaf $Change.Original) -ErrorAction Stop }
+                }
             }
             return "Restored $($Change.Original)."
         }
         'FolderMove' {
             if (-not (Test-Path -LiteralPath $Change.Backup)) { return "Backup $($Change.Backup) is gone; skipped." }
-            if ($Change.Service) { [void] (Stop-UFService -Name $Change.Service) }
-            try {
+            $svcs = Get-UFChangeServices -Change $Change
+            Invoke-UFWithServicesHeld -Name $svcs -Action {
                 Invoke-UFStep -Description ("move files from {0} back to {1}" -f $Change.Backup, $Change.Original) -Action {
                     if (-not (Test-Path -LiteralPath $Change.Original)) { New-Item -ItemType Directory -Path $Change.Original -Force | Out-Null }
-                    Get-ChildItem -LiteralPath $Change.Backup -Force | Move-Item -Destination $Change.Original -Force -ErrorAction Stop
+                    foreach ($item in @(Get-ChildItem -LiteralPath $Change.Backup -Force)) {
+                        $target = Join-Path $Change.Original $item.Name
+                        # Services may have recreated an item since the reset; keep the new one aside, restore the old one.
+                        if (Test-Path -LiteralPath $target) { Rename-Item -LiteralPath $target -NewName ("{0}.undo-{1}" -f $item.Name, (Get-Date).ToString('yyyyMMddHHmmss')) -ErrorAction Stop }
+                        Invoke-UFRetry -Services $svcs -Action { Move-Item -LiteralPath $item.FullName -Destination $Change.Original -Force -ErrorAction Stop }
+                    }
                 }
-            } finally {
-                if ($Change.Service) { Start-UFService -Name $Change.Service }
             }
             return "Moved files back to $($Change.Original)."
         }

@@ -67,7 +67,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Diagnose
         run: |
-          ./WindowsUpdateRepair.ps1 -ShowOk -ReportPath "$env:RUNNER_TEMP/diagnose"
+          ./WindowsUpdateRepair.ps1 -ShowOk -ReportPath "$env:RUNNER_TEMP/reports/diagnose"
           # Exit code 1 means Broken; a fresh runner may legitimately have findings, so only fail on errors.
           if ($LASTEXITCODE -gt 1) { exit $LASTEXITCODE }
           exit 0
@@ -75,8 +75,8 @@ jobs:
         run: ./WindowsUpdateRepair.ps1 -Explain 0x800f081f,0x80070643,0x80249999
       - name: Dry run of every repair
         run: |
-          ./WindowsUpdateRepair.ps1 -Fix -All -Level Deep -DryRun -Yes -IgnorePendingReboot -SkipNetwork -ReportPath "$env:RUNNER_TEMP/dryrun"
-          $j = Get-Content "$env:RUNNER_TEMP/dryrun/repair-report.json" -Raw | ConvertFrom-Json
+          ./WindowsUpdateRepair.ps1 -Fix -All -Level Deep -DryRun -Yes -IgnorePendingReboot -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/dryrun"
+          $j = Get-Content "$env:RUNNER_TEMP/reports/dryrun/repair-report.json" -Raw | ConvertFrom-Json
           if (-not $j.DryRun) { throw 'Report is not marked as a dry run' }
           $bad = @($j.Repairs | Where-Object { $_.Status -notin 'DryRun' })
           if ($bad) { $bad | Format-Table | Out-String | Write-Host; throw 'Dry run changed status unexpectedly' }
@@ -85,22 +85,26 @@ jobs:
           $sd = Join-Path $env:windir 'SoftwareDistribution'
           $marker = Join-Path $sd 'wur-ci-marker.txt'
           Set-Content -LiteralPath $marker -Value 'ci'
-          ./WindowsUpdateRepair.ps1 -Fix -Only ResetComponents -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/repair"
-          $j = Get-Content "$env:RUNNER_TEMP/repair/repair-report.json" -Raw | ConvertFrom-Json
+          ./WindowsUpdateRepair.ps1 -Fix -Only ResetComponents -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/repair"
+          $j = Get-Content "$env:RUNNER_TEMP/reports/repair/repair-report.json" -Raw | ConvertFrom-Json
           $reset = $j.Repairs | Where-Object Id -eq 'ResetComponents'
           if ($reset.Status -ne 'Done') { throw "ResetComponents: $($reset.Status) $($reset.Message)" }
           if (Test-Path -LiteralPath $marker) { throw 'SoftwareDistribution was not reset' }
           ./WindowsUpdateRepair.ps1 -Undo -Yes
           if (-not (Test-Path -LiteralPath $marker)) { throw 'Undo did not restore SoftwareDistribution' }
           Write-Host 'Reset and undo round trip OK'
+      - name: Collect run folders
+        if: always()
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'reports/runs'
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          $runs = 'C:/ProgramData/WindowsUpdateRepair/runs'
+          # Logs, manifests and reports only; backups of system folders are large and not useful as artifacts.
+          if (Test-Path $runs) { Get-ChildItem $runs -Directory | ForEach-Object { $d = Join-Path $dest $_.Name; New-Item -ItemType Directory $d -Force | Out-Null; Get-ChildItem $_.FullName -File | Copy-Item -Destination $d } }
       - name: Upload reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: reports-${{ matrix.shell }}
-          path: |
-            ${{ runner.temp }}/diagnose
-            ${{ runner.temp }}/dryrun
-            ${{ runner.temp }}/repair
-            C:/ProgramData/WindowsUpdateRepair/runs
+          path: ${{ runner.temp }}/reports
           if-no-files-found: ignore
