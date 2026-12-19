@@ -905,3 +905,33 @@ Describe 'Version pinning and deferral policies' {
         $ids | Should -Contain 'POLICY-DEFER-FEATURE'
     }
 }
+
+Describe 'Enablement-package releases share one servicing branch' {
+    BeforeAll {
+        $script:Rel = @(
+            [pscustomobject]@{ Build = 26200; Ubr = 10251; Kb = 'KB5143579'; Type = '2026-12 B' }
+            [pscustomobject]@{ Build = 26100; Ubr = 10251; Kb = 'KB5143579'; Type = '2026-12 B' }
+            [pscustomobject]@{ Build = 26200; Ubr = 9900; Kb = 'KB5140001'; Type = '2026-11 B' }
+            [pscustomobject]@{ Build = 22631; Ubr = 6200; Kb = 'KB5050002'; Type = '2025-11 B' }
+            [pscustomobject]@{ Build = 22621; Ubr = 6000; Kb = 'KB5050001'; Type = '2025-10 B' }
+        )
+    }
+    It 'treats 24H2/25H2 and 22H2/23H2 as siblings, and nothing else' {
+        Test-UFSameServicing -Build 26200 -Other 26100 | Should -BeTrue
+        Test-UFSameServicing -Build 22631 -Other 22621 | Should -BeTrue
+        Test-UFSameServicing -Build 26100 -Other 26100 | Should -BeTrue
+        Test-UFSameServicing -Build 26100 -Other 22631 | Should -BeFalse
+        Test-UFSameServicing -Build 20348 -Other 26100 | Should -BeFalse
+    }
+    It 'finds the KB for a 10.0.26100 component on a 25H2 PC' {
+        (Select-UFReleaseRowAny -Rows $script:Rel -Build 26100 -Ubr 10251 -Mode AtLeast).Kb | Should -Be 'KB5143579'
+    }
+    It 'falls back to the sibling when the component build has no rows any more' {
+        (Select-UFReleaseRowAny -Rows $script:Rel -Build 22621 -Ubr 6200 -Mode AtMost).Kb | Should -Be 'KB5050002'
+    }
+    It 'prefers an exact sibling match over a nearby row of the same build' {
+        $rows = @($script:Rel | Where-Object { -not ($_.Build -eq 26100 -and $_.Ubr -eq 10251) }) + [pscustomobject]@{ Build = 26100; Ubr = 9000; Kb = 'KB5139999'; Type = '2026-10 B' }
+        (Select-UFReleaseRow -Rows $rows -Build 26100 -Ubr 10251 -Mode AtMost).Kb | Should -Be 'KB5139999'
+        (Select-UFReleaseRowAny -Rows $rows -Build 26100 -Ubr 10251 -Mode AtMost).Kb | Should -Be 'KB5143579'
+    }
+}

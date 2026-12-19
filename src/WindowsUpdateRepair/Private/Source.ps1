@@ -52,6 +52,53 @@ function ConvertFrom-UFReleaseInfo {
     @($rows)
 }
 
+# Releases that share one servicing branch: the same component versions and the same monthly update, with the
+# newer release switched on by an enablement package. A 25H2 PC (build 26200) carries 10.0.26100.x components,
+# and a 23H2 PC (22631) carries 10.0.22621.x ones.
+$script:UFServicingSiblings = @{ 22621 = @(22631); 22631 = @(22621); 26100 = @(26200); 26200 = @(26100) }
+
+function Get-UFServicingBuilds {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [int] $Build)
+    @($Build) + @($script:UFServicingSiblings[$Build] | Where-Object { $_ })
+}
+
+function Test-UFSameServicing {
+    <#
+    .SYNOPSIS
+    True when two builds share a servicing branch (equal, or enablement-package siblings). Pure, so it is unit-tested.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [int] $Build, [Parameter(Mandatory)] [int] $Other)
+    (Get-UFServicingBuilds -Build $Build) -contains $Other
+}
+
+function Select-UFReleaseRowAny {
+    <#
+    .SYNOPSIS
+    Like Select-UFReleaseRow, but also looks at sibling builds of the same servicing branch: an exact match on any
+    of them first, then the nearest row by -Mode. Pure, so it is unit-tested.
+    #>
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()] [object[]] $Rows = @(),
+        [Parameter(Mandatory)] [int] $Build,
+        [Parameter(Mandatory)] [int] $Ubr,
+        [ValidateSet('Exact', 'AtLeast', 'AtMost')] [string] $Mode = 'Exact'
+    )
+    $builds = Get-UFServicingBuilds -Build $Build
+    foreach ($b in $builds) {
+        $r = Select-UFReleaseRow -Rows $Rows -Build $b -Ubr $Ubr -Mode Exact
+        if ($r) { return $r }
+    }
+    if ($Mode -eq 'Exact') { return $null }
+    foreach ($b in $builds) {
+        $r = Select-UFReleaseRow -Rows $Rows -Build $b -Ubr $Ubr -Mode $Mode
+        if ($r) { return $r }
+    }
+    $null
+}
+
 function Select-UFReleaseRow {
     <#
     .SYNOPSIS
@@ -91,7 +138,7 @@ function Resolve-UFKbForBuild {
     if (-not $script:UFReleaseCache.ContainsKey($page)) {
         $script:UFReleaseCache[$page] = ConvertFrom-UFReleaseInfo -Html (Invoke-UFWeb -Uri $page)
     }
-    $row = Select-UFReleaseRow -Rows $script:UFReleaseCache[$page] -Build $Build -Ubr $Ubr -Mode $Mode
+    $row = Select-UFReleaseRowAny -Rows $script:UFReleaseCache[$page] -Build $Build -Ubr $Ubr -Mode $Mode
     if ($row) { return $row.Kb }
     return $null
 }
@@ -368,7 +415,7 @@ function Find-UFMedia {
         foreach ($n in 'install.wim', 'install.esd') {
             $img = Join-Path $d.RootDirectory.FullName "sources\$n"
             if (Test-Path -LiteralPath $img) {
-                $idx = Get-UFImageIndex -ImagePath $img -Build $Build -EditionId $EditionId
+                $idx = Get-UFImageIndex -ImagePath $img -Build $Build -EditionId $EditionId -AllowSibling
                 if ($idx) { $found += [pscustomobject]@{ ImagePath = $img; Index = $idx.Index; Build = $idx.Build; Edition = $idx.Edition } }
             }
         }
@@ -382,14 +429,14 @@ function Get-UFImageIndex {
     Returns the image index in a WIM/ESD that matches the build (and edition when given).
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)] [string] $ImagePath, [Parameter(Mandatory)] [int] $Build, [string] $EditionId, [switch] $AllowNewer)
+    param([Parameter(Mandatory)] [string] $ImagePath, [Parameter(Mandatory)] [int] $Build, [string] $EditionId, [switch] $AllowNewer, [switch] $AllowSibling)
     if (-not (Get-Command -Name Get-WindowsImage -ErrorAction SilentlyContinue)) { return $null }
     $best = $null
     foreach ($i in @(Get-WindowsImage -ImagePath $ImagePath -ErrorAction SilentlyContinue)) {
         $d = Get-WindowsImage -ImagePath $ImagePath -Index $i.ImageIndex -ErrorAction SilentlyContinue
         if (-not $d) { continue }
         $imgBuild = $d.Version -replace '^\d+\.\d+\.(\d+).*$', '$1'
-        $sameBuild = ([int] $imgBuild -eq $Build)
+        $sameBuild = ([int] $imgBuild -eq $Build) -or ($AllowSibling -and (Test-UFSameServicing -Build $Build -Other ([int] $imgBuild)))
         $newer = ([int] $imgBuild -gt $Build)
         if (-not $sameBuild -and -not ($AllowNewer -and $newer)) { continue }
         $cand = [pscustomobject]@{ Index = $i.ImageIndex; Build = [int] $imgBuild; Edition = $d.EditionId; Name = $i.ImageName }
@@ -420,7 +467,7 @@ function Resolve-UFUserSource {
             $idx = $null
             if ($Source -match ':(\d+)$' -and $Source -notmatch '^[A-Za-z]:\d') { $idx = [int] $Matches[1] }
             if (-not $idx) {
-                $m = Get-UFImageIndex -ImagePath $path -Build $Build -EditionId $EditionId
+                $m = Get-UFImageIndex -ImagePath $path -Build $Build -EditionId $EditionId -AllowSibling
                 if (-not $m) { throw ("{0} has no image of build {1}. Use media of the same Windows build." -f $path, $Build) }
                 $idx = $m.Index
             }
@@ -435,7 +482,7 @@ function Resolve-UFUserSource {
             foreach ($n in 'sources\install.wim', 'sources\install.esd') {
                 $img = Join-Path $path $n
                 if (Test-Path -LiteralPath $img) {
-                    $m = Get-UFImageIndex -ImagePath $img -Build $Build -EditionId $EditionId
+                    $m = Get-UFImageIndex -ImagePath $img -Build $Build -EditionId $EditionId -AllowSibling
                     if (-not $m) { throw ("The media at {0} is not build {1}. Use media of the same Windows build." -f $path, $Build) }
                     return [pscustomobject]@{ DismSources = @(ConvertTo-UFDismSource -Source ("{0}:{1}" -f $img, $m.Index)); MediaRoot = $path }
                 }
@@ -493,7 +540,7 @@ function Get-UFRepairSources {
     $versions = [ordered]@{}
     $rtm = $false
     foreach ($d in $Damage) {
-        if ($d.Build -ne $plat.Build -or $null -eq $d.Ubr) { continue }
+        if ($null -eq $d.Build -or $null -eq $d.Ubr -or -not (Test-UFSameServicing -Build $plat.Build -Other $d.Build)) { continue }
         if ($d.Ubr -le 1 -and -not $d.Kb) { $rtm = $true; continue }
         $versions["$($d.Build).$($d.Ubr)"] = [pscustomobject]@{ Kb = $d.Kb; Mode = 'AtLeast' }
     }

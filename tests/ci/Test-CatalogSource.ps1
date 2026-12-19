@@ -11,12 +11,18 @@ $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot '../../src/WindowsUpdateRepair/WindowsUpdateRepair.psd1') -Force
 
 if (-not $Component) {
+    # Components carry the servicing branch's build, which differs from the OS build on enablement-package
+    # releases (25H2 is build 26200 with 10.0.26100.x components).
     $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-    $ver = '10.0.{0}.{1}' -f $cv.CurrentBuildNumber, $cv.UBR
     $arch = 'amd64'
     if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { $arch = 'arm64' }
-    $Component = (Get-ChildItem "$env:windir\WinSxS\Manifests" -Filter "$($arch)_microsoft-windows-*_$($ver)_*.manifest" | Sort-Object Length | Select-Object -First 1).BaseName
-    if (-not $Component) { throw "No component manifest at $ver" }
+    $builds = & (Get-Module WindowsUpdateRepair) { param($b) Get-UFServicingBuilds -Build $b } ([int] $cv.CurrentBuildNumber)
+    foreach ($b in $builds) {
+        $ver = '10.0.{0}.{1}' -f $b, $cv.UBR
+        $Component = (Get-ChildItem "$env:windir\WinSxS\Manifests" -Filter "$($arch)_microsoft-windows-*_$($ver)_*.manifest" | Sort-Object Length | Select-Object -First 1).BaseName
+        if ($Component) { break }
+    }
+    if (-not $Component) { throw ("No component manifest at build {0}, UBR {1}" -f ($builds -join ' or '), $cv.UBR) }
 }
 Write-Host "Component: $Component"
 New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
