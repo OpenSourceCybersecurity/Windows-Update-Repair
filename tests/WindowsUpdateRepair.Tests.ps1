@@ -467,9 +467,11 @@ Describe 'Extra checks' {
         $p.Codes.Keys | Should -Contain '0xC1900101 - 0x4000D'
         Get-UFSetupPhase -Extended '0x4000D' | Should -Match 'Second boot'
     }
-    It 'flags blocked internet updates without WSUS' {
+    It 'treats "do not connect" without WSUS as information only' {
         $policy = [pscustomobject]@{ UsesWsus = $false; WUServer = $null; UseWUServer = $null; NoAutoUpdate = $null; DisableWUAccess = $null; SetDisableUXWUAccess = $null; DoNotConnectToWU = 1; RepairContentServerSource = $null; PauseUpdatesExpiry = $null }
-        (Invoke-UFAnalysis -Facts (New-TestFacts @{ Policy = $policy }) | Where-Object Id -EQ 'POLICY-DNC-NO-WSUS').Recommends | Should -Contain 'PolicyReset'
+        $f = Invoke-UFAnalysis -Facts (New-TestFacts @{ Policy = $policy }) | Where-Object Id -EQ 'POLICY-DNC-NO-WSUS'
+        $f.Severity | Should -Be 'Info'
+        $f.Recommends | Should -BeNullOrEmpty
     }
 }
 

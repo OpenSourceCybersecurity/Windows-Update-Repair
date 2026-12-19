@@ -165,9 +165,12 @@ function Test-UFPolicyFacts {
         }
     }
     if ($Policy.DoNotConnectToWU -eq 1 -and -not $Policy.UsesWsus) {
-        New-UFFinding -Id 'POLICY-DNC-NO-WSUS' -Severity Critical -Category 'Policy' -Title 'Windows Update internet locations are blocked, but no WSUS server is set' `
-            -Detail 'DoNotConnectToWindowsUpdateInternetLocations=1 without WSUS leaves the machine with no update source at all.' -Recommends @('PolicyReset') `
-            -Advice @('Fix the Group Policy setting "Do not connect to any Windows Update Internet locations", or point the machine at WSUS.')
+        # Microsoft: this policy only applies when an intranet update service (WSUS) is configured, so on its own it
+        # blocks nothing (confirmed on a real Server 2025 runner, where scans work with it set). It bites the moment
+        # WSUS is set, by cutting off DISM's and the Store's internet fallback.
+        New-UFFinding -Id 'POLICY-DNC-NO-WSUS' -Severity Info -Category 'Policy' -Title '"Do not connect to any Windows Update Internet locations" is set without WSUS' `
+            -Detail 'DoNotConnectToWindowsUpdateInternetLocations=1 has no effect until a WSUS server is configured; then it also stops DISM and the Store from using Windows Update.' `
+            -Advice @('Nothing to do now. If you later point this machine at WSUS, expect DISM repairs to need -Source or the "Specify settings for optional component installation and component repair" policy.')
     }
     if ($Policy.NoAutoUpdate -eq 1) {
         New-UFFinding -Id 'POLICY-AU-OFF' -Severity Warning -Category 'Policy' -Title 'Automatic Updates is turned off by policy' `

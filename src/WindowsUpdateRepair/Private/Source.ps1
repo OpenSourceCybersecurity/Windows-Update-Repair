@@ -22,7 +22,7 @@ function Invoke-UFWeb {
         [int] $TimeoutSec = 60
     )
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { Write-Verbose 'TLS setting unchanged.' }
-    $p = @{ Uri = $Uri; Method = $Method; TimeoutSec = $TimeoutSec; UseBasicParsing = $true; UserAgent = 'OS-WindowsUpdateRepair/1.0'; ErrorAction = 'Stop' }
+    $p = @{ Uri = $Uri; Method = $Method; TimeoutSec = $TimeoutSec; UseBasicParsing = $true; ErrorAction = 'Stop' }
     if ($Body) { $p.Body = $Body; $p.ContentType = 'application/x-www-form-urlencoded' }
     (Invoke-WebRequest @p).Content
 }
@@ -172,7 +172,10 @@ function Get-UFCatalogFiles {
     param([Parameter(Mandatory)] [string] $Kb, [Parameter(Mandatory)] [string] $Architecture, [switch] $Server, [string] $DisplayVersion)
     $rows = ConvertFrom-UFCatalogSearch -Html (Invoke-UFWeb -Uri ($script:UFCatalogSearch -f $Kb))
     $pick = Select-UFCatalogUpdate -Rows $rows -Architecture $Architecture -Server:$Server -DisplayVersion $DisplayVersion
-    if (-not $pick) { throw ("The Microsoft Update Catalog has no matching cumulative update for {0}." -f $Kb) }
+    if (-not $pick) {
+        $seen = if ($rows) { ' It listed: ' + ((@($rows) | Select-Object -First 6 | ForEach-Object { $_.Title }) -join ' | ') } else { ' The search returned no results.' }
+        throw ("The Microsoft Update Catalog has no matching cumulative update for {0}.{1}" -f $Kb, $seen)
+    }
     $json = '[{"size":0,"languages":"","uidInfo":"' + $pick.UpdateId + '","updateID":"' + $pick.UpdateId + '"}]'
     $urls = ConvertFrom-UFCatalogDialog -Html (Invoke-UFWeb -Uri $script:UFCatalogDialog -Method Post -Body @{ updateIDs = $json })
     if (-not $urls) { throw ("The catalog returned no download links for {0}." -f $pick.Title) }
