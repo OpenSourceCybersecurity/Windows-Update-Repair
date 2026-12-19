@@ -69,6 +69,10 @@ function Repair-UFDefenderUpdate {
     param([hashtable] $Context)
     $exe = Get-UFMpCmdRun
     if (-not $exe) { return 'Microsoft Defender is not installed here; nothing to do.' }
+    $svc = Get-Service -Name 'WinDefend' -ErrorAction SilentlyContinue
+    if (-not $svc -or $svc.Status -ne 'Running') {
+        return ('The Microsoft Defender Antivirus service is not running here ({0}); another antivirus or a policy turned it off, so its updates do not apply.' -f $(if ($svc) { $svc.Status } else { 'not installed' }))
+    }
     $before = $null; $mode = $null
     if (Get-Command -Name Get-MpComputerStatus -ErrorAction SilentlyContinue) {
         try {

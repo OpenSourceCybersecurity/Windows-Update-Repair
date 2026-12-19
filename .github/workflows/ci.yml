@@ -179,7 +179,7 @@ jobs:
       - name: Page file repair, then undo
         run: |
           # Takes effect only after a restart, which CI never does; this checks the settings and the undo trail.
-          function Get-Pf { $cs = Get-CimInstance Win32_ComputerSystem; [pscustomobject]@{ Auto = [bool] $cs.AutomaticManagedPagefile; Settings = @(Get-CimInstance Win32_PageFileSetting | ForEach-Object { '{0}={1}-{2}' -f $_.Name, $_.InitialSize, $_.MaximumSize }) -join ';' } }
+          function Get-Pf { $cs = Get-CimInstance Win32_ComputerSystem; [pscustomobject]@{ Auto = [bool] $cs.AutomaticManagedPagefile; Settings = @(Get-CimInstance Win32_PageFileSetting | ForEach-Object { '{0}={1}-{2}' -f $_.Name.ToLowerInvariant(), $_.InitialSize, $_.MaximumSize } | Sort-Object) -join ';' } }
           $before = Get-Pf
           Write-Host ("Before: automatic={0} settings={1}" -f $before.Auto, $before.Settings)
           if ($before.Auto) { Write-Host 'This runner already lets Windows manage the page file; nothing to round-trip.'; exit 0 }

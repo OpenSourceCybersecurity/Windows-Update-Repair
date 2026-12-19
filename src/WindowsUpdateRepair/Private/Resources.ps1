@@ -82,6 +82,12 @@ function Restore-UFPageFileSettings {
     param([Parameter(Mandatory)] $Change)
     $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
     Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = [bool] $Change.PreviousAutomatic } -ErrorAction Stop
+    if ([bool] $Change.PreviousAutomatic) { return }
+    # Put back exactly the recorded set: Windows may leave its own entry behind when automatic management goes off.
+    $keep = @($Change.Settings | Where-Object { $_ -and $_.Name } | ForEach-Object { ([string] $_.Name).ToLowerInvariant() })
+    foreach ($e in @(Get-CimInstance -ClassName Win32_PageFileSetting -ErrorAction SilentlyContinue)) {
+        if ($keep -notcontains ([string] $e.Name).ToLowerInvariant()) { Remove-CimInstance -InputObject $e -ErrorAction Stop }
+    }
     foreach ($s in @($Change.Settings | Where-Object { $_ -and $_.Name })) {
         $existing = Get-CimInstance -ClassName Win32_PageFileSetting -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $s.Name }
         if (-not $existing) { $existing = New-CimInstance -ClassName Win32_PageFileSetting -Property @{ Name = [string] $s.Name } -ErrorAction Stop }
