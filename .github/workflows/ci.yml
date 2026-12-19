@@ -1,0 +1,311 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Let a running check finish (the break-and-repair job takes ~40 minutes); a newer push waits its turn.
+  cancel-in-progress: false
+
+jobs:
+  lint-and-test:
+    name: Lint and unit tests (${{ matrix.shell }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Pester and PSScriptAnalyzer
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -MinimumVersion 5.5.0 -Force -SkipPublisherCheck -Scope CurrentUser
+          Install-Module PSScriptAnalyzer -MinimumVersion 1.22.0 -Force -Scope CurrentUser
+      - name: PSScriptAnalyzer
+        run: |
+          $r = Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
+          $r | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+          if ($r) { throw "$($r.Count) analyzer finding(s)" }
+      - name: Pester
+        run: |
+          Import-Module Pester -MinimumVersion 5.5.0
+          $c = New-PesterConfiguration
+          $c.Run.Path = './tests'
+          $c.Run.Exit = $true
+          $c.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $c
+      - name: Error code doc is up to date
+        if: matrix.shell == 'pwsh'
+        run: |
+          ./tools/Build-ErrorCodeDoc.ps1
+          git diff --exit-code -- docs/ERROR-CODES.md
+
+  # Runs the real tool on a disposable Windows runner: full diagnosis, a dry run of every repair,
+  # then a real reset of the update components followed by undo, checking the folders come back.
+  windows-smoke:
+    name: Real run on ${{ matrix.os }} (${{ matrix.shell }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # windows-latest is Windows Server 2025, windows-2022 is Server 2022, windows-11-arm is Windows 11 on Arm64.
+          - { os: windows-latest, shell: powershell }
+          - { os: windows-latest, shell: pwsh }
+          - { os: windows-2022, shell: powershell }
+          - { os: windows-2022, shell: pwsh }
+          - { os: windows-11-arm, shell: powershell }
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Diagnose
+        run: |
+          ./WindowsUpdateRepair.ps1 -ShowOk -ReportPath "$env:RUNNER_TEMP/reports/diagnose"
+          # Exit code 1 means Broken; a fresh runner may legitimately have findings, so only fail on errors.
+          if ($LASTEXITCODE -gt 1) { exit $LASTEXITCODE }
+          exit 0
+      - name: Explain codes
+        run: ./WindowsUpdateRepair.ps1 -Explain 0x800f081f,0x800f0831,0x80073712,0x80070643,0x8024a105,0xc1900101,0x80249999
+      - name: Live lookup of this machine's update in the Microsoft Update Catalog
+        run: |
+          Import-Module ./src/WindowsUpdateRepair/WindowsUpdateRepair.psd1 -Force
+          $r = & (Get-Module WindowsUpdateRepair) {
+              $p = Get-UFPlatform
+              $s = Test-UFSupportedPlatform -Platform $p
+              if (-not $s.Supported) { throw $s.Reason }
+              $kb = Resolve-UFKbForBuild -Build $p.Build -Ubr $p.Ubr -Server:$s.IsServer -Mode AtMost
+              if (-not $kb) { throw ("No update found on the release information page for {0}.{1}" -f $p.Build, $p.Ubr) }
+              $f = Get-UFCatalogFiles -Kb $kb -Architecture $p.Architecture -Server:$s.IsServer -DisplayVersion $p.DisplayVersion
+              [pscustomobject]@{ Os = ('{0} {1}.{2} {3}' -f $s.Family, $p.Build, $p.Ubr, $p.Architecture); Kb = $kb; Title = $f.Title; Urls = $f.Urls }
+          }
+          Write-Host ("OS:    {0}" -f $r.Os)
+          Write-Host ("KB:    {0}" -f $r.Kb)
+          Write-Host ("Title: {0}" -f $r.Title)
+          $r.Urls | ForEach-Object { Write-Host ("File:  {0}" -f $_) }
+          if (-not ($r.Urls | Where-Object { $_ -match '\.(msu|cab)$' })) { throw 'The catalog gave no update package URL' }
+      - name: Unpack this machine's update from the catalog as a repair source
+        run: ./tests/ci/Test-CatalogSource.ps1 -WorkDir "$env:RUNNER_TEMP\catalog-source"
+      - name: Dry run of installing an update from the catalog
+        run: |
+          ./WindowsUpdateRepair.ps1 -Fix -CatalogKB KB5043080 -DryRun -Yes -IgnorePendingReboot -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/catalog-dryrun"
+          $j = Get-Content "$env:RUNNER_TEMP/reports/catalog-dryrun/repair-report.json" -Raw | ConvertFrom-Json
+          $m = $j.Repairs | Where-Object Id -eq 'CatalogInstall'
+          if ($m.Status -ne 'DryRun' -or $m.Message -notmatch 'KB5043080') { throw "Unexpected: $($m.Status) $($m.Message)" }
+      - name: Dry run of every repair
+        run: |
+          ./WindowsUpdateRepair.ps1 -Fix -All -Level Deep -DryRun -Yes -IgnorePendingReboot -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/dryrun"
+          $j = Get-Content "$env:RUNNER_TEMP/reports/dryrun/repair-report.json" -Raw | ConvertFrom-Json
+          if (-not $j.DryRun) { throw 'Report is not marked as a dry run' }
+          $bad = @($j.Repairs | Where-Object { $_.Status -notin 'DryRun' })
+          if ($bad) { $bad | Format-Table | Out-String | Write-Host; throw 'Dry run changed status unexpectedly' }
+      - name: Dry run of the opt-in repairs
+        run: |
+          Import-Module ./src/WindowsUpdateRepair/WindowsUpdateRepair.psd1 -Force
+          $manual = @(Get-WindowsUpdateRepairCatalog | Where-Object Manual | ForEach-Object Id)
+          Write-Host ("Opt-in repairs: {0}" -f ($manual -join ', '))
+          ./WindowsUpdateRepair.ps1 -Fix -Only ($manual -join ',') -Level Deep -DryRun -Yes -IgnorePendingReboot -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/dryrun-manual"
+          $j = Get-Content "$env:RUNNER_TEMP/reports/dryrun-manual/repair-report.json" -Raw | ConvertFrom-Json
+          $bad = @($j.Repairs | Where-Object { $_.Status -notin 'DryRun' })
+          if ($bad) { $bad | Format-Table | Out-String | Write-Host; throw 'Dry run of an opt-in repair failed' }
+          $j.Repairs | Format-Table Id, Status, Message -AutoSize | Out-String -Width 250 | Write-Host
+      - name: Defender update repair, for real
+        run: |
+          ./WindowsUpdateRepair.ps1 -Fix -Only DefenderUpdate -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/defender"
+          $j = Get-Content "$env:RUNNER_TEMP/reports/defender/repair-report.json" -Raw | ConvertFrom-Json
+          $r = $j.Repairs | Where-Object Id -eq 'DefenderUpdate'
+          Write-Host ("DefenderUpdate: {0} - {1}" -f $r.Status, $r.Message)
+          if ($r.Status -ne 'Done') { throw "DefenderUpdate: $($r.Status) $($r.Message)" }
+      - name: Reset components, then undo
+        run: |
+          $sd = Join-Path $env:windir 'SoftwareDistribution'
+          $marker = Join-Path $sd 'wur-ci-marker.txt'
+          Set-Content -LiteralPath $marker -Value 'ci'
+          ./WindowsUpdateRepair.ps1 -Fix -Only ResetComponents -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/repair"
+          $j = Get-Content "$env:RUNNER_TEMP/reports/repair/repair-report.json" -Raw | ConvertFrom-Json
+          $reset = $j.Repairs | Where-Object Id -eq 'ResetComponents'
+          if ($reset.Status -ne 'Done') { throw "ResetComponents: $($reset.Status) $($reset.Message)" }
+          if (Test-Path -LiteralPath $marker) { throw 'SoftwareDistribution was not reset' }
+          ./WindowsUpdateRepair.ps1 -Undo -Yes
+          if (-not (Test-Path -LiteralPath $marker)) { throw 'Undo did not restore SoftwareDistribution' }
+          Write-Host 'Reset and undo round trip OK'
+      - name: Log bundle for support
+        run: |
+          ./WindowsUpdateRepair.ps1 -CollectLogs -ReportPath "$env:RUNNER_TEMP/bundle"
+          $zip = Get-ChildItem "$env:RUNNER_TEMP/bundle" -Filter *.zip | Select-Object -First 1
+          if (-not $zip) { throw 'No log bundle was written' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $z = [IO.Compression.ZipFile]::OpenRead($zip.FullName)
+          try { $names = @($z.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }) } finally { $z.Dispose() }
+          Write-Host ("{0}: {1:N1} MB, {2} files" -f $zip.Name, ($zip.Length / 1MB), $names.Count)
+          foreach ($want in 'README.txt', 'CBS/CBS.log', 'DISM/dism.log', 'EventLogs/System.evtx', 'State/hotfixes.txt', 'Diagnosis/diagnosis.json') {
+              if ($names -notcontains $want) { throw "The bundle is missing $want" }
+          }
+      - name: Update blockers, removed then put back by undo
+        run: |
+          $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\UsoClient.exe'
+          New-Item -Path $ifeo -Force | Out-Null
+          New-ItemProperty -Path $ifeo -Name Debugger -Value 'C:\Windows\System32\systray.exe' -Force | Out-Null
+          New-NetFirewallRule -Name 'WUR-CI-Block' -DisplayName 'WUR CI block wuauserv' -Direction Outbound -Action Block -Service wuauserv | Out-Null
+          try {
+              ./WindowsUpdateRepair.ps1 -ShowOk -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/blockers-diagnose"
+              $global:LASTEXITCODE = 0   # the verdict is Broken (exit 1) by design here
+              $d = Get-ChildItem "$env:RUNNER_TEMP/reports/blockers-diagnose" -Filter *.json | Select-Object -First 1 | Get-Content -Raw | ConvertFrom-Json
+              foreach ($id in 'IFEO-HIJACK', 'FIREWALL-BLOCK') { if (-not ($d.Findings | Where-Object Id -eq $id)) { throw "Diagnosis missed $id" } }
+              ./WindowsUpdateRepair.ps1 -Fix -Only IfeoCleanup,FirewallRules -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/blockers"
+              $r = Get-Content "$env:RUNNER_TEMP/reports/blockers/repair-report.json" -Raw | ConvertFrom-Json
+              foreach ($id in 'IfeoCleanup', 'FirewallRules') {
+                  $x = $r.Repairs | Where-Object Id -eq $id
+                  Write-Host ("{0}: {1} - {2}" -f $id, $x.Status, $x.Message)
+                  if ($x.Status -ne 'Done') { throw "$id did not finish: $($x.Status) $($x.Message)" }
+              }
+              if ((Get-ItemProperty -Path $ifeo -ErrorAction SilentlyContinue).Debugger) { throw 'The IFEO hijack is still there' }
+              if ((Get-NetFirewallRule -Name 'WUR-CI-Block').Enabled -ne 'False') { throw 'The firewall rule is still enabled' }
+              ./WindowsUpdateRepair.ps1 -Undo -Yes
+              if ((Get-ItemProperty -Path $ifeo).Debugger -ne 'C:\Windows\System32\systray.exe') { throw 'Undo did not restore the IFEO value' }
+              if ((Get-NetFirewallRule -Name 'WUR-CI-Block').Enabled -ne 'True') { throw 'Undo did not re-enable the firewall rule' }
+              Write-Host 'Blocker repair and undo round trip OK'
+          } finally {
+              Remove-Item -Path $ifeo -Recurse -Force -ErrorAction SilentlyContinue
+              Remove-NetFirewallRule -Name 'WUR-CI-Block' -ErrorAction SilentlyContinue
+          }
+      - name: Page file repair, then undo
+        run: |
+          # Takes effect only after a restart, which CI never does; this checks the settings and the undo trail.
+          function Get-Pf { $cs = Get-CimInstance Win32_ComputerSystem; [pscustomobject]@{ Auto = [bool] $cs.AutomaticManagedPagefile; Settings = @(Get-CimInstance Win32_PageFileSetting | ForEach-Object { '{0}={1}-{2}' -f $_.Name.ToLowerInvariant(), $_.InitialSize, $_.MaximumSize } | Sort-Object) -join ';' } }
+          $before = Get-Pf
+          Write-Host ("Before: automatic={0} settings={1}" -f $before.Auto, $before.Settings)
+          if ($before.Auto) { Write-Host 'This runner already lets Windows manage the page file; nothing to round-trip.'; exit 0 }
+          ./WindowsUpdateRepair.ps1 -Fix -Only PageFile -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/pagefile"
+          $mid = Get-Pf
+          Write-Host ("After repair: automatic={0} settings={1}" -f $mid.Auto, $mid.Settings)
+          if (-not $mid.Auto) { throw 'PageFile did not turn on automatic management' }
+          ./WindowsUpdateRepair.ps1 -Undo -Yes
+          $after = Get-Pf
+          Write-Host ("After undo: automatic={0} settings={1}" -f $after.Auto, $after.Settings)
+          if ($after.Auto -ne $before.Auto -or $after.Settings -ne $before.Settings) { throw 'Undo did not restore the page file settings' }
+          Write-Host 'Page file repair and undo round trip OK'
+      - name: Collect run folders
+        if: always()
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'reports/runs'
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          $runs = 'C:/ProgramData/WindowsUpdateRepair/runs'
+          # Logs, manifests and reports only; backups of system folders are large and not useful as artifacts.
+          if (Test-Path $runs) { Get-ChildItem $runs -Directory | ForEach-Object { $d = Join-Path $dest $_.Name; New-Item -ItemType Directory $d -Force | Out-Null; Get-ChildItem $_.FullName -File | Copy-Item -Destination $d } }
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-${{ matrix.os }}-${{ matrix.shell }}
+          path: ${{ runner.temp }}/reports
+          if-no-files-found: ignore
+
+  # End to end: break a component manifest in WinSxS on purpose, stop DISM from using Windows Update as a repair
+  # source (as on a WSUS-managed server), then check ManifestRepair finds the damage in CBS.log, fetches the
+  # matching cumulative update from the Microsoft Update Catalog and repairs the store from it.
+  manifest-repair-e2e:
+    name: Break a manifest and repair it (powershell)
+    runs-on: windows-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - name: Healthy store first
+        run: |
+          ./WindowsUpdateRepair.ps1 -Fix -Only ManifestRepair -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -NoDownload -ReportPath "$env:RUNNER_TEMP/reports/healthy"
+          $j = Get-Content "$env:RUNNER_TEMP/reports/healthy/repair-report.json" -Raw | ConvertFrom-Json
+          $m = $j.Repairs | Where-Object Id -eq 'ManifestRepair'
+          Write-Host ("ManifestRepair: {0} - {1}" -f $m.Status, $m.Message)
+          if ($m.Status -ne 'Done') { throw 'ManifestRepair failed on the untouched runner' }
+      - name: Break a component manifest
+        run: |
+          $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          $ver = '10.0.{0}.{1}' -f $cv.CurrentBuildNumber, $cv.UBR
+          $skip = 'servicing|cbs|dism|wcp|kernel|boot|ntfs|registry|setup|deploy|smss|winlogon|lsa|crypt|security|update|trusted|wim|pnp|shell|explorer|powershell|dotnet|netfx|clr|rpc|svchost|ntdll|kernelbase|combase|ole|msvcrt|ucrt|bits|wuau|uso|winrm|tcpip|dns|dhcp|net'
+          $all = @(Get-ChildItem "$env:windir\WinSxS\Manifests" -Filter "amd64_microsoft-windows-*_$($ver)_*.manifest")
+          Write-Host ("{0} component manifests at {1}" -f $all.Count, $ver)
+          $pick = $all | Where-Object { $_.Name -notmatch $skip } | Sort-Object Length | Select-Object -First 1
+          if (-not $pick) { throw "No component manifest at $ver to break" }
+          $path = $pick.FullName
+          Write-Host "Breaking $path"
+          takeown /f $path /a | Out-Null
+          icacls $path /grant '*S-1-5-32-544:F' | Out-Null
+          $bytes = [IO.File]::ReadAllBytes($path)
+          $mid = [int] ($bytes.Length / 2)
+          for ($i = $mid; $i -lt [Math]::Min($bytes.Length, $mid + 32); $i++) { $bytes[$i] = $bytes[$i] -bxor 0xFF }
+          [IO.File]::WriteAllBytes($path, $bytes)
+          Set-Content -LiteralPath "$env:RUNNER_TEMP/broken.txt" -Value $pick.BaseName
+      - name: Stop DISM using Windows Update as a repair source
+        run: |
+          $k = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Servicing'
+          New-Item -Path $k -Force | Out-Null
+          New-ItemProperty -Path $k -Name UseWindowsUpdate -PropertyType DWord -Value 2 -Force | Out-Null
+      - name: ManifestRepair
+        run: |
+          ./WindowsUpdateRepair.ps1 -Fix -Only ManifestRepair -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/e2e"
+          $j = Get-Content "$env:RUNNER_TEMP/reports/e2e/repair-report.json" -Raw | ConvertFrom-Json
+          $m = $j.Repairs | Where-Object Id -eq 'ManifestRepair'
+          Write-Host ("ManifestRepair: {0} - {1}" -f $m.Status, $m.Message)
+          $j.RepairDetails | ConvertTo-Json -Depth 5 | Write-Host
+          $broken = (Get-Content "$env:RUNNER_TEMP/broken.txt" -Raw).Trim()
+          $found = @($j.RepairDetails.ManifestFound) -join "`n"
+          if ($found -notmatch [regex]::Escape(($broken -split '_')[1])) { throw "CBS.log analysis did not name the broken component $broken" }
+          if ($m.Status -ne 'Done') { throw 'ManifestRepair did not repair the store' }
+      - name: Store is healthy again
+        run: |
+          $out = dism.exe /Online /English /Cleanup-Image /ScanHealth | Out-String
+          Write-Host $out
+          if ($out -notmatch 'No component store corruption detected') { throw 'The component store is still damaged' }
+      - name: Catalog repair source for the broken component
+        # DISM usually fixes a broken manifest from Windows' local update cache, so the step above may not need the
+        # catalog. This exercises that path for real and has DISM repair using only the downloaded update.
+        run: ./tests/ci/Test-CatalogSource.ps1 -Component (Get-Content "$env:RUNNER_TEMP/broken.txt" -Raw).Trim() -WorkDir "$env:RUNNER_TEMP\catalog-source" -RunDism -TryInstall
+      - name: CatalogInstall for this machine's own update
+        run: |
+          $kb = & (Import-Module ./src/WindowsUpdateRepair/WindowsUpdateRepair.psd1 -Force -PassThru) {
+              $p = Get-UFPlatform
+              Resolve-UFKbForBuild -Build $p.Build -Ubr $p.Ubr -Server:((Test-UFSupportedPlatform -Platform $p).IsServer) -Mode AtMost
+          }
+          Write-Host "This machine's update: $kb"
+          ./WindowsUpdateRepair.ps1 -Fix -CatalogKB $kb -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/catalog-install"
+          $j = Get-Content "$env:RUNNER_TEMP/reports/catalog-install/repair-report.json" -Raw | ConvertFrom-Json
+          $m = $j.Repairs | Where-Object Id -eq 'CatalogInstall'
+          Write-Host ("CatalogInstall: {0} - {1}" -f $m.Status, $m.Message)
+          if ($m.Status -ne 'Done') { throw 'CatalogInstall failed' }
+          if (Test-Path 'C:/ProgramData/WindowsUpdateRepair/runs/*/catalog') { throw 'Downloaded files were left behind' }
+      - name: Remove the test policy
+        if: always()
+        run: Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Servicing' -Name UseWindowsUpdate -ErrorAction SilentlyContinue
+      - name: Collect logs
+        if: always()
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'reports/runs'
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          $runs = 'C:/ProgramData/WindowsUpdateRepair/runs'
+          if (Test-Path $runs) { Get-ChildItem $runs -Directory | ForEach-Object { $d = Join-Path $dest $_.Name; New-Item -ItemType Directory $d -Force | Out-Null; Get-ChildItem $_.FullName -File | Copy-Item -Destination $d } }
+          Copy-Item "$env:windir/Logs/CBS/CBS.log" (Join-Path $env:RUNNER_TEMP 'reports/CBS.log') -ErrorAction SilentlyContinue
+          Copy-Item "$env:windir/Logs/DISM/dism.log" (Join-Path $env:RUNNER_TEMP 'reports/dism.log') -ErrorAction SilentlyContinue
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free -AutoSize | Out-String | Write-Host
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-manifest-e2e
+          path: ${{ runner.temp }}/reports
+          if-no-files-found: ignore
