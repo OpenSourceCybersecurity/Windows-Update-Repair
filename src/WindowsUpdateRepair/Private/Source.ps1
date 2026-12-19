@@ -22,7 +22,8 @@ function Invoke-UFWeb {
         [int] $TimeoutSec = 60
     )
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { Write-Verbose 'TLS setting unchanged.' }
-    $p = @{ Uri = $Uri; Method = $Method; TimeoutSec = $TimeoutSec; UseBasicParsing = $true; ErrorAction = 'Stop' }
+    # The catalog localises titles by the caller's language or location; ask for English so titles can be matched.
+    $p = @{ Uri = $Uri; Method = $Method; TimeoutSec = $TimeoutSec; UseBasicParsing = $true; ErrorAction = 'Stop'; Headers = @{ 'Accept-Language' = 'en-US,en;q=0.9' } }
     if ($Body) { $p.Body = $Body; $p.ContentType = 'application/x-www-form-urlencoded' }
     (Invoke-WebRequest @p).Content
 }
@@ -120,7 +121,10 @@ function ConvertFrom-UFCatalogSearch {
 function Select-UFCatalogUpdate {
     <#
     .SYNOPSIS
-    Picks the cumulative update row that matches this OS (Windows 11 vs Server) and architecture.
+    Picks the cumulative update row that matches this OS (Windows 11 vs Server) and architecture. Titles are
+    normally English; if the catalog answered in another language, falls back to product and architecture,
+    which stay in English, and takes the shortest title (Dynamic and other variants add words). Pure, so it is
+    unit-tested.
     #>
     [CmdletBinding()]
     param(
@@ -131,19 +135,17 @@ function Select-UFCatalogUpdate {
     )
     $archWord = 'x64'
     if ($Architecture -match '(?i)arm64') { $archWord = 'arm64' }
-    $candidates = @($Rows | Where-Object {
-            $t = $_.Title
-            ($t -match '(?i)Cumulative Update') -and
-            ($t -notmatch '(?i)Dynamic|Safe OS|Setup|\.NET|Hotpatch|Preview of Quality Rollup') -and
-            ($t -match "(?i)$archWord") -and
-            ($(if ($Server) { $t -match '(?i)server operating system|Windows Server' } else { $t -match '(?i)Windows 11' }))
-        })
-    # One KB can serve several versions (24H2 and 25H2); prefer the row for the installed version.
+    $product = if ($Server) { '(?i)server operating system|Windows Server' } else { '(?i)Windows 11' }
+    $notLcu = '(?i)Dynamic|Safe OS|SafeOS|Setup|\.NET|Hotpatch|Preview of Quality Rollup|Servicing Stack'
+    $mine = @($Rows | Where-Object { $_.Title -match $product -and $_.Title -match "(?i)\b$archWord\b|$archWord-based" -and $_.Title -notmatch $notLcu })
     if ($DisplayVersion) {
-        $mine = @($candidates | Where-Object { $_.Title -match ("(?i)version {0}\b" -f [regex]::Escape($DisplayVersion)) })
-        if ($mine) { return $mine[0] }
+        $ver = @($mine | Where-Object { $_.Title -match ("(?i)version {0}\b|\b{0}\b" -f [regex]::Escape($DisplayVersion)) })
+        if ($ver) { $mine = $ver }
     }
-    $candidates | Select-Object -First 1
+    $english = @($mine | Where-Object { $_.Title -match '(?i)Cumulative Update' })
+    if ($english) { return $english[0] }
+    if (@($Rows | Where-Object { $_.Title -match '(?i)Cumulative Update' })) { return $null }
+    $mine | Sort-Object { $_.Title.Length } | Select-Object -First 1
 }
 
 function ConvertFrom-UFCatalogDialog {

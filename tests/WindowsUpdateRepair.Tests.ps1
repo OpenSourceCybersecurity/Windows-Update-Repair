@@ -430,6 +430,19 @@ Describe 'Repair sources' {
         (Select-UFReleaseRow -Rows $rows -Build 26100 -Ubr 2700 -Mode AtMost).Kb | Should -Be 'KB5048667'
         Select-UFReleaseRow -Rows $rows -Build 26100 -Ubr 3000 -Mode AtLeast | Should -BeNullOrEmpty
     }
+    It 'still finds the update when the catalog answers in another language (seen from a runner in Japan)' {
+        # Japanese text built from escapes so this file stays ASCII.
+        $lcu = [regex]::Unescape('\u30d9\u30fc\u30b9 \u30b7\u30b9\u30c6\u30e0\u7528\u306e\u7d2f\u7a4d\u66f4\u65b0\u30d7\u30ed\u30b0\u30e9\u30e0')
+        $dyn = [regex]::Unescape('\u30d9\u30fc\u30b9 \u30b7\u30b9\u30c6\u30e0\u7528\u306e\u52d5\u7684\u7d2f\u7a4d\u66f4\u65b0\u30d7\u30ed\u30b0\u30e9\u30e0')
+        $rows = @(
+            [pscustomobject]@{ UpdateId = 'd'; Title = "2026-12 Microsoft server operating system version 24H2 x64 $dyn (KB5143580) (26100.34034)" }
+            [pscustomobject]@{ UpdateId = 'j'; Title = "2026-12 Microsoft server operating system version 24H2 x64 $lcu (KB5143580) (26100.34034)" }
+            [pscustomobject]@{ UpdateId = 'a'; Title = "2026-12 Microsoft server operating system version 24H2 ARM64 $lcu (KB5143580) (26100.34034)" }
+        )
+        (Select-UFCatalogUpdate -Rows $rows -Architecture 'AMD64' -Server -DisplayVersion '24H2').UpdateId | Should -Be 'j'
+        (Select-UFCatalogUpdate -Rows $rows -Architecture 'ARM64' -Server).UpdateId | Should -Be 'a'
+        Select-UFCatalogUpdate -Rows $rows -Architecture 'AMD64' | Should -BeNullOrEmpty
+    }
     It 'prefers the catalog row for the installed version when one KB serves two' {
         $rows = @(
             [pscustomobject]@{ UpdateId = 'a'; Title = '2026-12 Cumulative Update for Windows 11, version 25H2 for x64-based Systems (KB5135566)' }

@@ -16,6 +16,7 @@ if (-not $Component) {
     if (-not $Component) { throw "No component manifest at $ver" }
 }
 Write-Host "Component: $Component"
+New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 
 $t0 = Get-Date
 $src = & (Get-Module WindowsUpdateRepair) {
