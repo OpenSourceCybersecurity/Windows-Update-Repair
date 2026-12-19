@@ -948,3 +948,19 @@ Describe 'Enablement-package releases share one servicing branch' {
         (Select-UFReleaseRowAny -Rows $rows -Build 26100 -Ubr 10251 -Mode AtMost).Kb | Should -Be 'KB5143579'
     }
 }
+
+Describe 'Opt-in repairs' {
+    It 'never runs an opt-in repair just because a finding suggests it, at any level' {
+        $f = New-UFFinding -Id 'SECUREBOOT-CERT-PENDING' -Severity Warning -Category 'Secure Boot' -Title 'x' -Recommends @('SecureBootCerts', 'PolicyReset', 'WsusIdentity')
+        foreach ($lvl in 'Standard', 'Deep') {
+            $plan = Get-UFRepairPlan -Findings @($f) -Level $lvl
+            $plan.Selected.Id | Should -Not -Contain 'SecureBootCerts'
+            $plan.Selected.Id | Should -Not -Contain 'WsusIdentity'
+            $plan.Selected.Id | Should -Not -Contain 'PolicyReset'
+            ($plan.Deferred | Where-Object Id -EQ 'SecureBootCerts').Why | Should -Match '-Only SecureBootCerts'
+        }
+    }
+    It 'runs it when named with -Only' {
+        (Get-UFRepairPlan -Only @('SecureBootCerts') -Level Standard).Selected.Id | Should -Contain 'SecureBootCerts'
+    }
+}

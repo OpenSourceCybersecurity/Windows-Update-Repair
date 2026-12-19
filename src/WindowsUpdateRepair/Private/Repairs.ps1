@@ -114,7 +114,12 @@ function Get-UFRepairPlan {
             Reboot = $r.Reboot; Minutes = $r.Minutes; Description = $r.Description; Because = @($reasons[$id] | Select-Object -Unique) }
         $tooDeep = $script:UFLevelRank[$r.Level] -gt $maxRank -and -not $Only
         $heldForReboot = $RebootPending -and $r.Level -ne 'Safe' -and -not $Only
-        if ($tooDeep) {
+        # Opt-in repairs are suggested by findings but only ever run when named with -Only.
+        $optIn = $r.Manual -and -not $Only
+        if ($optIn) {
+            $item | Add-Member -NotePropertyName Why -NotePropertyValue ("Opt-in only: run with -Only {0}" -f $r.Id)
+            [void] $deferred.Add($item)
+        } elseif ($tooDeep) {
             $item | Add-Member -NotePropertyName Why -NotePropertyValue ("Needs -Level {0}" -f $r.Level)
             [void] $deferred.Add($item)
         } elseif ($heldForReboot) {
