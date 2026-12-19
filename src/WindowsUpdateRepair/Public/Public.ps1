@@ -139,7 +139,10 @@ function Repair-WindowsUpdate {
             $prevQuiet = $script:UFState.Quiet
             $script:UFState.Quiet = $true
             try {
-                $f2 = Get-UFFacts -SkipNetwork:$SkipNetwork -SkipDism:(-not ($realRepairs.Id -contains 'DismRestore'))
+                # Re-check the component store whenever a repair touched servicing (ManifestRepair, CatalogInstall and
+                # the others, not only DismRestore), so the after-verdict reflects it.
+                $touchedStore = @($realRepairs.Id | Where-Object { $script:UFServicingRepairs -contains $_ }).Count -gt 0
+                $f2 = Get-UFFacts -SkipNetwork:$SkipNetwork -SkipDism:(-not $touchedStore)
                 $after = New-UFReport -Facts $f2 -Findings (Invoke-UFAnalysis -Facts $f2)
             } finally { $script:UFState.Quiet = $prevQuiet }
         }
