@@ -69,7 +69,10 @@ function Repair-WindowsUpdate {
         [string] $ReportPath,
         [switch] $NoDownload,
         [string[]] $HideKB = @(),
-        [string[]] $CatalogKB = @()
+        [string[]] $CatalogKB = @(),
+        # Used by Invoke-WindowsUpdateCheck: reuse its diagnosis and add the findings from its update search.
+        $Facts,
+        [object[]] $ExtraFindings = @()
     )
     [void] (Assert-UFSupportedPlatform)
     if (-not (Test-UFIsAdmin)) { throw 'Repairs need administrator rights. Start PowerShell with "Run as administrator".' }
@@ -89,11 +92,17 @@ function Repair-WindowsUpdate {
     $script:UFDryRun = [bool] $DryRun
     $started = Get-Date
     try {
-        Write-UFLog -Level Step -Message 'Diagnosing before repair'
-        $facts = Get-UFFacts -SkipNetwork:$SkipNetwork
-        $findings = Invoke-UFAnalysis -Facts $facts
-        $before = New-UFReport -Facts $facts -Findings $findings
-        Write-UFSummary -Report $before
+        if ($Facts) {
+            $facts = $Facts
+            $findings = Join-UFFindings -Findings @(Invoke-UFAnalysis -Facts $facts) -Extra $ExtraFindings
+            $before = New-UFReport -Facts $facts -Findings $findings
+        } else {
+            Write-UFLog -Level Step -Message 'Diagnosing before repair'
+            $facts = Get-UFFacts -SkipNetwork:$SkipNetwork
+            $findings = Join-UFFindings -Findings @(Invoke-UFAnalysis -Facts $facts) -Extra $ExtraFindings
+            $before = New-UFReport -Facts $facts -Findings $findings
+            Write-UFSummary -Report $before
+        }
 
         $rebootPending = ($facts.Reboot -and $facts.Reboot.Pending -and -not $IgnorePendingReboot)
         $plan = Get-UFRepairPlan -Findings $findings -Level $Level -Only $Only -Exclude $Exclude -All:$All -RebootPending:$rebootPending
@@ -349,10 +358,151 @@ function Install-PendingWindowsUpdate {
         $code = ConvertTo-UFHex -Value $ur.HResult
         $lvl = if ($status -like 'Succeeded*') { 'Ok' } else { 'Error' }
         Write-UFLog -Level $lvl -Message ("{0}: {1} {2}" -f $wanted.Item($i).Title, $status, $(if ($code -ne '0x00000000') { $code } else { '' }))
-        [pscustomobject]@{ Title = $wanted.Item($i).Title; Result = $status; HResult = $code; DownloadResult = [int] $dlRes.ResultCode }
+        [pscustomobject]@{ Title = $wanted.Item($i).Title; Result = $status; HResult = $code; DownloadResult = [int] $dlRes.ResultCode; RebootRequired = [bool] $ur.RebootRequired }
     }
     if ($res.RebootRequired) { Write-UFLog -Level Warn -Message 'Restart the computer to finish installing.' }
     @($out)
+}
+
+function Invoke-WindowsUpdateCheck {
+    <#
+    .SYNOPSIS
+    Finds the updates this PC is missing, works out why each one is not installing, repairs those causes,
+    installs the updates and shows what is left.
+    .DESCRIPTION
+    1. Searches Windows Update (or WSUS) for applicable updates that are not installed. A failing search is the
+       first cause to fix.
+    2. Diagnoses the PC and matches each missing update to its install history: failing (with the error code and
+       its meaning), downloaded and waiting, or not tried yet and what is holding it.
+    3. Plans repairs from those causes and the diagnosis, asks once, and runs them (undo works as usual).
+    4. Installs the missing updates, searches again, and reports each one as installed, installed pending a
+       restart, still failing (with the new code), or still waiting, with next steps.
+    Never restarts the computer. -DryRun stops after step 3's plan and changes nothing.
+    .EXAMPLE
+    Invoke-WindowsUpdateCheck -DryRun
+    .EXAMPLE
+    Invoke-WindowsUpdateCheck -Level Deep -Force
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param(
+        [ValidateSet('Safe', 'Standard', 'Deep')] [string] $Level = 'Standard',
+        [string] $Source,
+        [switch] $IncludeDrivers,
+        [switch] $NoInstall,
+        [switch] $DryRun,
+        [switch] $IgnorePendingReboot,
+        [switch] $NoRestorePoint,
+        [switch] $NoDownload,
+        [switch] $SkipNetwork,
+        [switch] $Force,
+        [string] $ReportPath
+    )
+    [void] (Assert-UFSupportedPlatform)
+    if ($WhatIfPreference) { $DryRun = $true }
+    if (-not $DryRun -and -not (Test-UFIsAdmin)) { throw 'Repairing and installing updates needs administrator rights. Add -DryRun to only look.' }
+
+    Write-UFLog -Level Step -Message 'Looking for missing updates'
+    $missing = Get-UFMissingUpdates -IncludeDrivers:$IncludeDrivers
+    Write-UFLog -Level Step -Message 'Working out why they are not installing'
+    $facts = Get-UFFacts -SkipNetwork:$SkipNetwork
+    $base = @(Invoke-UFAnalysis -Facts $facts)
+    $causes = @(Resolve-UFMissingUpdateCause -Missing $missing.Updates -History $facts.History -Findings $base)
+    $extra = @(Get-UFCheckFindings -Missing $missing -Causes $causes)
+    $findings = Join-UFFindings -Findings $base -Extra $extra
+    $report = New-UFReport -Facts $facts -Findings $findings
+    Write-UFSummary -Report $report
+    Write-UFMissingUpdates -Missing $missing -Causes $causes
+    $rebootPending = [bool] ($facts.Reboot -and $facts.Reboot.Pending -and -not $IgnorePendingReboot)
+    $plan = Get-UFRepairPlan -Findings $findings -Level $Level -RebootPending:$rebootPending
+    Write-UFPlan -Plan $plan
+    $realRepairs = @($plan.Selected | Where-Object { $_.Id -ne 'Rescan' })
+    $count = @($missing.Updates).Count
+
+    $repair = $null
+    $installs = @()
+    $after = $null
+    $outcome = @($causes | ForEach-Object { [pscustomobject]@{ Title = $_.Title; Kb = $_.Kb; Before = $_.Status; Outcome = 'NotRun'; Why = $_.Why } })
+    $stopped = $null
+    if ($DryRun) {
+        $stopped = 'Dry run: nothing was changed. Run without -DryRun to repair and install.'
+    } elseif (-not $realRepairs -and $missing.Ok -and $count -eq 0) {
+        $stopped = 'This PC is up to date and nothing needs repairing.'
+    } else {
+        $what = @()
+        if ($realRepairs) { $what += ('run {0} repair(s)' -f $realRepairs.Count) }
+        if (-not $NoInstall -and ($count -or -not $missing.Ok)) { $what += 'install the missing updates' }
+        if (-not $what) {
+            $stopped = 'Nothing to repair, and -NoInstall leaves installing the missing updates to Windows Update.'
+        } elseif (-not $Force -and -not $PSCmdlet.ShouldProcess($env:COMPUTERNAME, ($what -join ' and '))) {
+            $stopped = 'Cancelled. Nothing was changed.'
+        }
+    }
+    if ($stopped) {
+        Write-UFLog -Level Info -Message $stopped
+    } else {
+        if ($realRepairs) {
+            $p = @{ Level = $Level; Facts = $facts; ExtraFindings = $extra; IgnorePendingReboot = $IgnorePendingReboot
+                NoRestorePoint = $NoRestorePoint; NoDownload = $NoDownload; SkipNetwork = $SkipNetwork; Force = $true }
+            if ($Source) { $p.Source = $Source }
+            if ($ReportPath) { $p.ReportPath = $ReportPath }
+            $repair = Repair-WindowsUpdate @p
+        }
+        if (-not $NoInstall) {
+            Write-UFLog -Level Step -Message 'Installing the missing updates'
+            try {
+                $installs = @(Install-PendingWindowsUpdate -IncludeDrivers:$IncludeDrivers -Force)
+            } catch {
+                Write-UFLog -Level Error -Message $_.Exception.Message
+            }
+            Write-UFLog -Level Step -Message 'Searching again'
+            $after = Get-UFMissingUpdates -IncludeDrivers:$IncludeDrivers
+            $outcome = @(Merge-UFCheckOutcome -Before $causes -Installs $installs -After $after)
+        }
+    }
+
+    # Console result per update, and what to try next.
+    if ($outcome -and -not $DryRun -and -not $NoInstall -and -not ($stopped)) {
+        Write-Host ''
+        Write-Host '  Result:' -ForegroundColor White
+        foreach ($o in $outcome) {
+            $color = switch ($o.Outcome) { 'Installed' { 'Green' } 'InstalledRestart' { 'Green' } 'StillFailing' { 'Red' } default { 'Yellow' } }
+            $label = if ($o.Kb) { $o.Kb } else { '-' }
+            Write-Host ('   {0,-10} {1,-16} {2}' -f $label, $o.Outcome, $o.Title) -ForegroundColor $color
+            if ($o.Outcome -notlike 'Installed*') { Write-Host ('              {0}' -f $o.Why) -ForegroundColor Gray }
+        }
+        if ($after -and -not $after.Ok) { Write-Host ('  Windows Update still cannot search for updates ({0}).' -f $after.Code) -ForegroundColor Red }
+        $next = @(Get-UFCheckNextSteps -Outcome $outcome -Level $Level)
+        if ($next) {
+            Write-Host '  Next:' -ForegroundColor White
+            foreach ($n in $next) { Write-Host ('   - {0}' -f $n) -ForegroundColor DarkYellow }
+        }
+        if (@($outcome | Where-Object Outcome -EQ 'InstalledRestart')) { Write-UFLog -Level Warn -Message 'Restart the computer to finish installing.' }
+        Write-Host ''
+    }
+
+    $report | Add-Member -NotePropertyName Updates -NotePropertyValue @($outcome) -Force
+    $report | Add-Member -NotePropertyName ScanCode -NotePropertyValue $missing.Code -Force
+    if ($after) { $report | Add-Member -NotePropertyName ScanCodeAfter -NotePropertyValue $after.Code -Force }
+    $report | Add-Member -NotePropertyName Plan -NotePropertyValue $plan -Force
+    $report | Add-Member -NotePropertyName DryRun -NotePropertyValue ([bool] $DryRun) -Force
+    if ($repair) {
+        $report | Add-Member -NotePropertyName Repairs -NotePropertyValue @($repair.Repairs) -Force
+        $report | Add-Member -NotePropertyName VerdictBefore -NotePropertyValue $report.Verdict -Force
+        $report | Add-Member -NotePropertyName RunId -NotePropertyValue $repair.RunId -Force
+        $report.Verdict = $repair.Verdict
+    }
+    $report | Add-Member -NotePropertyName Installs -NotePropertyValue @($installs) -Force
+    $report | Add-Member -NotePropertyName StillMissing -NotePropertyValue @($outcome | Where-Object { $_.Outcome -eq 'StillFailing' -or $_.Outcome -eq 'StillMissing' -or ($_.Outcome -eq 'NotRun' -and -not $DryRun) }).Count -Force
+    # A chosen folder gets a fixed name (like repair-report.json); the default folder keeps every check.
+    if ($ReportPath) {
+        $files = Save-UFReport -Report $report -Directory $ReportPath -BaseName 'check-report'
+    } else {
+        $dir = Join-Path (Get-UFDataRoot) 'reports'
+        $files = Save-UFReport -Report $report -Directory $dir -BaseName ('check-{0}-{1}' -f $env:COMPUTERNAME, (Get-Date).ToString('yyyyMMdd-HHmmss'))
+    }
+    $report | Add-Member -NotePropertyName ReportFiles -NotePropertyValue $files -Force
+    Write-UFLog -Level Info -Message ("Report: {0}" -f $files.Html)
+    $report
 }
 
 function Invoke-WindowsUpdateFleet {

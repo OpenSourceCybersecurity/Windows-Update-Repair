@@ -56,7 +56,7 @@ jobs:
   windows-smoke:
     name: Real run on ${{ matrix.os }} (${{ matrix.shell }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 50
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -122,6 +122,19 @@ jobs:
           $bad = @($j.Repairs | Where-Object { $_.Status -notin 'DryRun' })
           if ($bad) { $bad | Format-Table | Out-String | Write-Host; throw 'Dry run of an opt-in repair failed' }
           $j.Repairs | Format-Table Id, Status, Message -AutoSize | Out-String -Width 250 | Write-Host
+      - name: Check for missing updates, read-only
+        run: |
+          ./WindowsUpdateRepair.ps1 -Check -DryRun -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/check-dryrun"
+          $code = $LASTEXITCODE
+          $j = Get-Content "$env:RUNNER_TEMP/reports/check-dryrun/check-report.json" -Raw | ConvertFrom-Json
+          if (-not $j.DryRun) { throw 'Check report is not marked as a dry run' }
+          if (-not $j.PSObject.Properties['Updates']) { throw 'Check report has no Updates list' }
+          if ($j.PSObject.Properties['RunId']) { throw 'A read-only check ran repairs' }
+          Write-Host ("Missing: {0}  search error: {1}  exit code: {2}" -f @($j.Updates).Count, $j.ScanCode, $code)
+          @($j.Updates) | Format-Table Kb, Before, Why -AutoSize -Wrap | Out-String -Width 250 | Write-Host
+          # 1 means updates are missing or the search fails, which a runner image can legitimately have.
+          if ($code -gt 1) { exit $code }
+          exit 0
       - name: Defender update repair, for real
         run: |
           ./WindowsUpdateRepair.ps1 -Fix -Only DefenderUpdate -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/defender"
@@ -198,6 +211,30 @@ jobs:
           Write-Host ("After undo: automatic={0} settings={1}" -f $after.Auto, $after.Settings)
           if ($after.Auto -ne $before.Auto -or $after.Settings -ne $before.Settings) { throw 'Undo did not restore the page file settings' }
           Write-Host 'Page file repair and undo round trip OK'
+      # Last, because it installs whatever the runner is missing. The Server 2022 and Arm64 images ship with the
+      # Windows Update service disabled, so this is the "updates are not installing" case end to end.
+      - name: Check, repair the causes and install the missing updates, then undo the repairs
+        timeout-minutes: 40
+        run: |
+          ./WindowsUpdateRepair.ps1 -Check -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/check"
+          $code = $LASTEXITCODE
+          $j = Get-Content "$env:RUNNER_TEMP/reports/check/check-report.json" -Raw | ConvertFrom-Json
+          Write-Host ("Search before: {0}  after: {1}  still missing: {2}  exit code: {3}" -f $j.ScanCode, $j.ScanCodeAfter, $j.StillMissing, $code)
+          @($j.Updates) | Format-Table Kb, Before, Outcome, Why -AutoSize -Wrap | Out-String -Width 250 | Write-Host
+          @($j.Installs) | Format-Table Title, Result, HResult, RebootRequired -AutoSize -Wrap | Out-String -Width 250 | Write-Host
+          if ($code -gt 1) { exit $code }
+          if ($j.DryRun) { throw 'Report is marked as a dry run' }
+          if ($j.ScanCodeAfter) { throw "Windows Update still cannot search after the check: $($j.ScanCodeAfter)" }
+          $failed = @($j.Repairs | Where-Object { $_ -and $_.Status -eq 'Failed' })
+          if ($failed) { $failed | Format-Table Id, Status, Message -AutoSize -Wrap | Out-String -Width 250 | Write-Host; throw 'A repair chosen by the check failed' }
+          $j.Repairs | Format-Table Id, Status, Message -AutoSize -Wrap | Out-String -Width 250 | Write-Host
+          if ($j.RunId) {
+            Import-Module ./src/WindowsUpdateRepair/WindowsUpdateRepair.psd1 -Force
+            $u = @(Undo-WindowsUpdateRepair -RunId $j.RunId -Force)
+            $u | Format-Table Type, RepairId, Status, Message -AutoSize -Wrap | Out-String -Width 250 | Write-Host
+            if (@($u | Where-Object Status -EQ 'Failed')) { throw 'Undo of the check repairs failed' }
+          }
+          exit 0
       - name: Collect run folders
         if: always()
         run: |

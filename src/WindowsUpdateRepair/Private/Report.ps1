@@ -92,6 +92,21 @@ table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:6px 8px;
             [void] $sb.Append(('<p class="muted">Before repairs: <b>{0}</b> &rarr; after: <b>{1}</b>. Undo with <code>.\WindowsUpdateRepair.ps1 -Undo -RunId {2}</code></p>' -f (E $Report.VerdictBefore), (E $Report.Verdict), (E $Report.RunId)))
         }
     }
+    if ($Report.PSObject.Properties['Updates']) {
+        [void] $sb.Append('<h2>Missing updates</h2>')
+        if ($Report.PSObject.Properties['ScanCode'] -and $Report.ScanCode) {
+            [void] $sb.Append(('<div class="card f critical">Windows Update could not search for updates: <code>{0}</code></div>' -f (E $Report.ScanCode)))
+        } elseif (-not $Report.Updates) {
+            [void] $sb.Append('<div class="card">No updates were missing.</div>')
+        } else {
+            [void] $sb.Append('<div class="card"><table><tr><th>Update</th><th>KB</th><th>Before</th><th>Result</th><th>Why</th></tr>')
+            foreach ($u in $Report.Updates) {
+                $cls = switch -Wildcard ($u.Outcome) { 'Installed*' { 'done' } 'StillFailing' { 'failed' } default { 'skipped' } }
+                [void] $sb.Append(('<tr><td>{0}</td><td class="mono">{1}</td><td>{2}</td><td class="{3}">{4}</td><td>{5}</td></tr>' -f (E $u.Title), (E $u.Kb), (E $u.Before), $cls, (E $u.Outcome), (E $u.Why)))
+            }
+            [void] $sb.Append('</table></div>')
+        }
+    }
     [void] $sb.Append('<h2>Findings</h2>')
     foreach ($f in $Report.Findings) {
         $cls = $f.Severity.ToLowerInvariant()

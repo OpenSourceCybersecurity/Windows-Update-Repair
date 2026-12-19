@@ -18,6 +18,7 @@ $script:UFSourceFiles = @(
     'Private/SecureBoot.ps1'
     'Private/Defender.ps1'
     'Private/Resources.ps1'
+    'Private/Check.ps1'
     'Private/LogBundle.ps1'
     'Private/Undo.ps1'
     'Private/Report.ps1'
@@ -35,4 +36,5 @@ Export-ModuleMember -Function @(
     'Install-PendingWindowsUpdate'
     'Invoke-WindowsUpdateFleet'
     'Export-WindowsUpdateLogBundle'
+    'Invoke-WindowsUpdateCheck'
 )

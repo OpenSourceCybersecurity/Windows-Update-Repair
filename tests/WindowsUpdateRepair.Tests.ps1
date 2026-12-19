@@ -4,7 +4,7 @@
 BeforeAll {
     $root = Join-Path (Split-Path -Parent $PSScriptRoot) 'src/WindowsUpdateRepair'
     $script:UFVersion = 'test'
-    foreach ($f in 'Core', 'Platform', 'ErrorCodes', 'ErrorNames', 'Probes', 'Cbs', 'Source', 'Analyzers', 'Repairs', 'AdvancedRepairs', 'Blockers', 'Lifecycle', 'SecureBoot', 'Defender', 'Resources', 'LogBundle', 'Undo', 'Report') {
+    foreach ($f in 'Core', 'Platform', 'ErrorCodes', 'ErrorNames', 'Probes', 'Cbs', 'Source', 'Analyzers', 'Repairs', 'AdvancedRepairs', 'Blockers', 'Lifecycle', 'SecureBoot', 'Defender', 'Resources', 'Check', 'LogBundle', 'Undo', 'Report') {
         . (Join-Path $root "Private/$f.ps1")
     }
     . (Join-Path $root 'Public/Public.ps1')
@@ -994,5 +994,101 @@ Describe 'Undo after a partial failure' {
         } finally {
             Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
         }
+    }
+}
+
+Describe 'Check: missing updates and why they are not installing' {
+    BeforeAll {
+        function New-Missing { param([string] $Title, [string] $Kb, [bool] $Downloaded = $false) [pscustomobject]@{ Title = $Title; Kb = $Kb; UpdateId = [guid]::NewGuid().ToString(); Classification = 'Security Updates'; Severity = 'Critical'; SizeMB = 900; Downloaded = $Downloaded; Driver = $false; Released = (Get-Date).AddDays(-5) } }
+        function New-Hist { param([string] $Title, [string] $Kb, [string] $Result, [int] $DaysAgo, [string] $Code = '0x800F0922') [pscustomobject]@{ Date = (Get-Date).AddDays(-$DaysAgo); Title = $Title; Operation = 'Install'; Result = $Result; HResult = $Code; Kb = $Kb } }
+        $script:Cu = '2026-12 Cumulative Update for Windows 11, version 25H2 for x64-based Systems (KB5143579)'
+        $script:Net = '2026-12 Cumulative Update for .NET Framework 3.5 and 4.8.1 for Windows 11, version 25H2 for x64 (KB5070001)'
+        $script:Drv = 'Realtek Semiconductor Corp. - Extension - 10.0.26100.1'
+    }
+    It 'explains a missing update that keeps failing with its last code' {
+        $h = [pscustomobject]@{ Available = $true; Items = @((New-Hist $script:Cu 'KB5143579' 'Failed' 1), (New-Hist $script:Cu 'KB5143579' 'Failed' 3 '0x800F081F')) }
+        $c = @(Resolve-UFMissingUpdateCause -Missing @(New-Missing $script:Cu 'KB5143579') -History $h)
+        $c[0].Status | Should -Be 'Failing'
+        $c[0].Failures | Should -Be 2
+        $c[0].LastCode | Should -Be '0x800F0922'
+        $c[0].Why | Should -Match '^0x800F0922'
+        $c[0].Repairs | Should -Not -BeNullOrEmpty
+    }
+    It 'ignores failures from before the last success' {
+        $h = [pscustomobject]@{ Available = $true; Items = @((New-Hist $script:Cu 'KB5143579' 'Failed' 9), (New-Hist $script:Cu 'KB5143579' 'Succeeded' 5 '0x00000000')) }
+        (Resolve-UFMissingUpdateCause -Missing @(New-Missing $script:Cu 'KB5143579') -History $h).Status | Should -Be 'NotTried'
+    }
+    It 'names what holds back an update that has not failed' {
+        $f = @(New-UFFinding -Id 'POLICY-PAUSED' -Severity Warning -Category 'Policy' -Title 'Paused')
+        $c = Resolve-UFMissingUpdateCause -Missing @(New-Missing $script:Net 'KB5070001') -History $null -Findings $f
+        $c.Status | Should -Be 'NotTried'
+        $c.Why | Should -Match 'paused'
+        $pending = @(New-UFFinding -Id 'REBOOT-PENDING' -Severity Warning -Category 'Reboot' -Title 'Restart'), $f[0]
+        (Resolve-UFMissingUpdateCause -Missing @(New-Missing $script:Net 'KB5070001' $true) -Findings $pending).Why | Should -Match 'restart is pending'
+    }
+    It 'matches updates without a KB by title' {
+        $h = [pscustomobject]@{ Available = $true; Items = @(New-Hist $script:Drv $null 'Failed' 2 '0x80070103') }
+        (Resolve-UFMissingUpdateCause -Missing @(New-Missing $script:Drv $null) -History $h).Status | Should -Be 'Failing'
+    }
+    It 'turns a failed search into a critical finding with repairs' {
+        $f = Get-UFCheckFindings -Missing ([pscustomobject]@{ Ok = $false; Code = '0x8024402C'; Error = 'proxy'; Updates = @() })
+        $f.Id | Should -Be 'CHECK-SCAN-FAILED'
+        $f.Severity | Should -Be 'Critical'
+        $f.Recommends | Should -Not -BeNullOrEmpty
+    }
+    It 'turns each failing missing update into a finding the planner uses' {
+        $h = [pscustomobject]@{ Available = $true; Items = @(New-Hist $script:Cu 'KB5143579' 'Failed' 1 '0x800F081F') }
+        $causes = @(Resolve-UFMissingUpdateCause -Missing @(New-Missing $script:Cu 'KB5143579') -History $h)
+        $f = @(Get-UFCheckFindings -Missing ([pscustomobject]@{ Ok = $true; Updates = @() }) -Causes $causes)
+        $f[0].Id | Should -Be 'MISSING-KB5143579'
+        (Get-UFRepairPlan -Findings $f).Selected.Id | Should -Contain 'ManifestRepair'
+    }
+    It 'reports each update as installed, restart needed, still failing or still missing' {
+        $before = @(
+            [pscustomobject]@{ Title = $script:Cu; Kb = 'KB5143579'; Status = 'Failing'; Why = 'x' }
+            [pscustomobject]@{ Title = $script:Net; Kb = 'KB5070001'; Status = 'NotTried'; Why = 'y' }
+            [pscustomobject]@{ Title = $script:Drv; Kb = $null; Status = 'Failing'; Why = 'z' }
+            [pscustomobject]@{ Title = 'Some other update (KB5000001)'; Kb = 'KB5000001'; Status = 'NotTried'; Why = 'w' }
+        )
+        $installs = @(
+            [pscustomobject]@{ Title = $script:Cu; Result = 'Succeeded'; HResult = '0x00000000'; RebootRequired = $true }
+            [pscustomobject]@{ Title = $script:Net; Result = 'Succeeded'; HResult = '0x00000000'; RebootRequired = $false }
+            [pscustomobject]@{ Title = $script:Drv; Result = 'Failed'; HResult = '0x80070103'; RebootRequired = $false }
+        )
+        $after = [pscustomobject]@{ Ok = $true; Updates = @([pscustomobject]@{ Title = $script:Drv; Kb = $null }, [pscustomobject]@{ Title = 'Some other update (KB5000001)'; Kb = 'KB5000001' }) }
+        $o = @(Merge-UFCheckOutcome -Before $before -Installs $installs -After $after)
+        ($o | Where-Object Kb -EQ 'KB5143579').Outcome | Should -Be 'InstalledRestart'
+        ($o | Where-Object Kb -EQ 'KB5070001').Outcome | Should -Be 'Installed'
+        ($o | Where-Object Title -EQ $script:Drv).Outcome | Should -Be 'StillFailing'
+        ($o | Where-Object Title -EQ $script:Drv).Why | Should -Match '^0x80070103'
+        ($o | Where-Object Kb -EQ 'KB5000001').Outcome | Should -Be 'StillMissing'
+        $o.Count | Should -Be 4
+    }
+    It 'reports updates the first search could not list, once the repairs fixed the search' {
+        $installs = @(
+            [pscustomobject]@{ Title = $script:Cu; Result = 'Succeeded'; HResult = '0x00000000'; RebootRequired = $true }
+            [pscustomobject]@{ Title = $script:Net; Result = 'Failed'; HResult = '0x80070643'; RebootRequired = $false }
+        )
+        $after = [pscustomobject]@{ Ok = $true; Updates = @(
+                [pscustomobject]@{ Title = $script:Net; Kb = 'KB5070001' }
+                [pscustomobject]@{ Title = 'Next update (KB5000002)'; Kb = 'KB5000002' }) }
+        $o = @(Merge-UFCheckOutcome -Before @() -Installs $installs -After $after)
+        $o.Count | Should -Be 3
+        ($o | Where-Object Kb -EQ 'KB5143579').Outcome | Should -Be 'InstalledRestart'
+        ($o | Where-Object Kb -EQ 'KB5070001').Outcome | Should -Be 'StillFailing'
+        ($o | Where-Object Kb -EQ 'KB5070001').Why | Should -Match '^0x80070643'
+        ($o | Where-Object Kb -EQ 'KB5000002').Outcome | Should -Be 'StillMissing'
+        @($o | ForEach-Object Before | Select-Object -Unique) | Should -Be @('Unknown')
+    }
+    It 'suggests the catalog for a cumulative update and hiding for a driver that are still failing' {
+        $o = @(
+            [pscustomobject]@{ Title = $script:Cu; Kb = 'KB5143579'; Outcome = 'StillFailing' }
+            [pscustomobject]@{ Title = $script:Drv; Kb = $null; Outcome = 'StillFailing' }
+        )
+        $n = @(Get-UFCheckNextSteps -Outcome $o)
+        ($n -join ' ') | Should -Match '-CatalogKB KB5143579'
+        ($n -join ' ') | Should -Match '-HideKB'
+        ($n -join ' ') | Should -Match '-Level Deep'
+        Get-UFCheckNextSteps -Outcome @([pscustomobject]@{ Title = 'x'; Kb = 'KB1'; Outcome = 'Installed' }) | Should -BeNullOrEmpty
     }
 }

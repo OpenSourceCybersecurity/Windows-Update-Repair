@@ -171,9 +171,46 @@ function Stop-UFService {
             if (-not $s -or $s.Status -eq 'Stopped') { return }
             Start-Sleep -Milliseconds 500
         }
+        # Stuck in "stopping" (seen with CryptSvc right after a Defender update). The usual fix is
+        # taskkill /f /fi "services eq <name>"; do that only when the host process runs this service alone.
+        $stuckPid = Get-UFServiceSoleHostPid -Name $Name
+        if ($stuckPid) {
+            Write-UFLog -Level Warn -Message ("{0} is stuck stopping; ending its own host process ({1})." -f $Name, $stuckPid)
+            Stop-Process -Id $stuckPid -Force -ErrorAction SilentlyContinue
+            $deadline = (Get-Date).AddSeconds(20)
+            while ((Get-Date) -lt $deadline) {
+                $s = Get-Service -Name $Name -ErrorAction SilentlyContinue
+                if (-not $s -or $s.Status -eq 'Stopped') { return }
+                Start-Sleep -Milliseconds 500
+            }
+        }
         throw "Service $Name did not stop within $TimeoutSec seconds. Restart the computer and try again."
     }
     return $true
+}
+
+function Get-UFServiceSoleHostPid {
+    <#
+    .SYNOPSIS
+    The process id hosting a service, but only if no other running service shares that process.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Name)
+    try {
+        $w = Get-CimInstance -ClassName Win32_Service -Filter ("Name='{0}'" -f $Name) -ErrorAction Stop
+        if (-not $w -or [int] $w.ProcessId -le 0) { return $null }
+        $shared = @(Get-CimInstance -ClassName Win32_Service -Filter ("ProcessId={0}" -f [int] $w.ProcessId) -ErrorAction Stop)
+        if ($shared.Count -ne 1) {
+            Write-UFLog -Level Info -Message ("{0} shares its process with {1}; not ending it." -f $Name, (($shared | Where-Object Name -NE $Name | ForEach-Object Name) -join ', '))
+            return $null
+        }
+        $proc = Get-Process -Id ([int] $w.ProcessId) -ErrorAction Stop
+        if ($proc.ProcessName -ne 'svchost') { return $null }
+        return [int] $w.ProcessId
+    } catch {
+        Write-UFLog -Level Debug -Message ("Host process of {0}: {1}" -f $Name, $_.Exception.Message)
+        return $null
+    }
 }
 
 function Start-UFService {
@@ -501,7 +538,7 @@ function Repair-UFBitsQueue {
 function Repair-UFResetComponents {
     [CmdletBinding()]
     param([hashtable] $Context)
-    $core = @('wuauserv', 'BITS', 'CryptSvc')
+    $cryptStuck = $null
     # Helpers first, best effort: some builds refuse to stop them, and they don't own the folders we rename.
     foreach ($s in @('UsoSvc', 'DoSvc', 'msiserver')) {
         try { [void] (Stop-UFService -Name $s -TimeoutSec 30) } catch { Write-UFLog -Level Info -Message ("{0} did not stop; continuing." -f $s) }
@@ -510,15 +547,22 @@ function Repair-UFResetComponents {
     try {
         # Triggers restart Windows Update and BITS within seconds; hold them disabled until the folders are swapped.
         $held = @(Suspend-UFServiceStart -Name @('wuauserv', 'BITS') -RepairId 'ResetComponents')
-        foreach ($s in $core) { [void] (Stop-UFService -Name $s) }
+        foreach ($s in @('wuauserv', 'BITS')) { [void] (Stop-UFService -Name $s) }
+        # catroot2 belongs to CryptSvc alone. If it will not stop, still reset the update cache and say so.
+        try { [void] (Stop-UFService -Name 'CryptSvc') } catch { $cryptStuck = $_.Exception.Message }
         Rename-UFFolderAside -Path (Join-Path $env:windir 'SoftwareDistribution') -RepairId 'ResetComponents' -Services @('wuauserv', 'BITS', 'UsoSvc', 'DoSvc')
-        Rename-UFFolderAside -Path (Join-Path $env:windir 'System32\catroot2') -RepairId 'ResetComponents' -Services @('CryptSvc')
+        if (-not $cryptStuck) {
+            Rename-UFFolderAside -Path (Join-Path $env:windir 'System32\catroot2') -RepairId 'ResetComponents' -Services @('CryptSvc')
+        } else {
+            Write-UFLog -Level Warn -Message ("Left catroot2 in place: {0}" -f $cryptStuck)
+        }
         [void] (Repair-UFBitsQueue -Context $Context -LeaveStopped)
     } finally {
         Resume-UFServiceStart -Saved $held
         # Always bring services back, even if a step failed.
         foreach ($s in @('CryptSvc', 'BITS', 'wuauserv', 'UsoSvc', 'DoSvc')) { Start-UFService -Name $s }
     }
+    if ($cryptStuck) { return 'Update cache reset (old copy kept for undo). The catalog database (catroot2) was left as is because Cryptographic Services would not stop; restart and run ResetComponents again to reset it too.' }
     'Update cache and catalog database reset (old copies kept for undo).'
 }
 

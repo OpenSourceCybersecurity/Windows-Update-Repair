@@ -12,6 +12,11 @@ Supported on Windows 11 and Windows Server 2022 or later. Older Windows is refus
 Diagnose only. Prints findings, the verdict and the repair plan, and saves an HTML report.
 
 .EXAMPLE
+.\WindowsUpdateRepair.ps1 -Check
+Lists the updates this PC is missing and why each one is not installing, repairs those causes (asks once),
+installs the updates, searches again and shows what is left. Add -DryRun to only look.
+
+.EXAMPLE
 .\WindowsUpdateRepair.ps1 -Fix -DryRun
 Shows every step the repair would take without changing anything.
 
@@ -61,17 +66,20 @@ Diagnoses many computers over PowerShell remoting and writes a fleet summary.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Diagnose')]
 param(
+    [Parameter(ParameterSetName = 'Check', Mandatory)] [switch] $Check,
+    [Parameter(ParameterSetName = 'Check')] [switch] $NoInstall,
+    [Parameter(ParameterSetName = 'Check')] [switch] $IncludeDrivers,
     [Parameter(ParameterSetName = 'Fix', Mandatory)] [switch] $Fix,
-    [Parameter(ParameterSetName = 'Fix')] [Parameter(ParameterSetName = 'Fleet')]
+    [Parameter(ParameterSetName = 'Fix')] [Parameter(ParameterSetName = 'Fleet')] [Parameter(ParameterSetName = 'Check')]
     [ValidateSet('Safe', 'Standard', 'Deep')] [string] $Level = 'Standard',
     [Parameter(ParameterSetName = 'Fix')] [string[]] $Only = @(),
     [Parameter(ParameterSetName = 'Fix')] [string[]] $Exclude = @(),
     [Parameter(ParameterSetName = 'Fix')] [switch] $All,
-    [Parameter(ParameterSetName = 'Fix')] [string] $Source,
-    [Parameter(ParameterSetName = 'Fix')] [switch] $IgnorePendingReboot,
-    [Parameter(ParameterSetName = 'Fix')] [switch] $NoRestorePoint,
+    [Parameter(ParameterSetName = 'Fix')] [Parameter(ParameterSetName = 'Check')] [string] $Source,
+    [Parameter(ParameterSetName = 'Fix')] [Parameter(ParameterSetName = 'Check')] [switch] $IgnorePendingReboot,
+    [Parameter(ParameterSetName = 'Fix')] [Parameter(ParameterSetName = 'Check')] [switch] $NoRestorePoint,
     [Parameter(ParameterSetName = 'Fix')] [switch] $InstallUpdates,
-    [Parameter(ParameterSetName = 'Fix')] [switch] $NoDownload,
+    [Parameter(ParameterSetName = 'Fix')] [Parameter(ParameterSetName = 'Check')] [switch] $NoDownload,
     [Parameter(ParameterSetName = 'Fix')] [string[]] $HideKB = @(),
     [Parameter(ParameterSetName = 'Fix')] [string[]] $CatalogKB = @(),
 
@@ -90,9 +98,9 @@ param(
     [Parameter(ParameterSetName = 'Fleet')] [pscredential] $Credential,
     [Parameter(ParameterSetName = 'Fleet')] [switch] $FleetRepair,
 
-    [Parameter(ParameterSetName = 'Fix')] [Parameter(ParameterSetName = 'Undo')] [Parameter(ParameterSetName = 'Install')] [Parameter(ParameterSetName = 'Fleet')]
+    [Parameter(ParameterSetName = 'Fix')] [Parameter(ParameterSetName = 'Undo')] [Parameter(ParameterSetName = 'Install')] [Parameter(ParameterSetName = 'Fleet')] [Parameter(ParameterSetName = 'Check')]
     [switch] $DryRun,
-    [Parameter(ParameterSetName = 'Fix')] [Parameter(ParameterSetName = 'Undo')] [Parameter(ParameterSetName = 'Install')] [Parameter(ParameterSetName = 'Fleet')]
+    [Parameter(ParameterSetName = 'Fix')] [Parameter(ParameterSetName = 'Undo')] [Parameter(ParameterSetName = 'Install')] [Parameter(ParameterSetName = 'Fleet')] [Parameter(ParameterSetName = 'Check')]
     [switch] $Yes,
 
     [switch] $SkipNetwork,
@@ -169,6 +177,19 @@ switch ($PSCmdlet.ParameterSetName) {
         $r = Undo-WindowsUpdateRepair -RunId $RunId -DryRun:$DryRun -Force:$Yes
         $r | Format-Table Type, RepairId, Status, Message -AutoSize -Wrap
         return
+    }
+    'Check' {
+        Assert-Supported
+        if (-not $DryRun) { Assert-Admin }
+        $p = @{ Level = $Level; DryRun = $DryRun; Force = $Yes; NoInstall = $NoInstall; IncludeDrivers = $IncludeDrivers
+            IgnorePendingReboot = $IgnorePendingReboot; NoRestorePoint = $NoRestorePoint; NoDownload = $NoDownload; SkipNetwork = $SkipNetwork }
+        if ($Source) { $p.Source = $Source }
+        if ($ReportPath) { $p.ReportPath = $ReportPath }
+        $r = Invoke-WindowsUpdateCheck @p
+        # 0: nothing left missing (or a dry run that could search); 1: updates still missing or the search fails.
+        $scan = if ($r -and $r.PSObject.Properties['ScanCodeAfter']) { $r.ScanCodeAfter } elseif ($r) { $r.ScanCode } else { $null }
+        if ($r -and ($r.StillMissing -gt 0 -or $scan)) { exit 1 }
+        exit 0
     }
     'Install' {
         Assert-Supported
