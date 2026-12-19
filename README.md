@@ -92,7 +92,7 @@ Repairs come in three levels. `-Level Standard` is the default; Deep repairs onl
 | `WinHttpProxy` | Deep | yes | Resets a stale machine-wide WinHTTP proxy. |
 | `ServiceSecurity` | Deep | yes | Resets BITS and Windows Update service permissions to the Windows defaults. |
 | `BitsQueue` | Safe | yes | Cancels BITS jobs and moves the BITS queue aside. |
-| `DefenderUpdate` | Safe | no | Clears Defender's cached dynamic signatures and updates through Defender's own client (`MpCmdRun`), falling back to the Microsoft Malware Protection Center. |
+| `DefenderUpdate` | Safe | no | Clears Defender's cached dynamic signatures and updates through Defender's own client (`MpCmdRun`), falling back to the Microsoft Malware Protection Center and then Microsoft Update, and waits for an update that is already running. Failures name the HRESULT, not just MpCmdRun's exit code 2. |
 | `WsusIdentity` | Standard, manual | yes | Resets `SusClientId` for cloned machines sharing one WSUS identity. |
 | `PolicyReset` | Deep, manual | yes | Exports and clears local Windows Update policy. |
 | `ResetComponents` | Standard | yes | Stops services, renames `SoftwareDistribution` and `catroot2` (kept as backups), clears BITS, starts services. |

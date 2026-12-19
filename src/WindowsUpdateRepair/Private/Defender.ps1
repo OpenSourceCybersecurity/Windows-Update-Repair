@@ -61,7 +61,7 @@ function Get-UFMpCmdRun {
 $script:UFRepairCatalog += @(
     [pscustomobject]@{ Id = 'DefenderUpdate'; Order = 36; Level = 'Safe'; Manual = $false; Reversible = $false; Reboot = $false; Minutes = 3
         Name = 'Repair Microsoft Defender updates'
-        Description = 'Clears Defender''s cached dynamic signatures and updates security intelligence through Defender''s own client (MpCmdRun), falling back to the Microsoft Malware Protection Center download. Fixes KB2267602 and platform updates failing in Windows Update.' }
+        Description = 'Clears Defender''s cached dynamic signatures and updates security intelligence through Defender''s own client (MpCmdRun), falling back to the Microsoft Malware Protection Center download and then Microsoft Update, and waits for an update that is already running. Fixes KB2267602 and platform updates failing in Windows Update.' }
 )
 
 function Repair-UFDefenderUpdate {
@@ -88,17 +88,81 @@ function Repair-UFDefenderUpdate {
         $r = Invoke-UFNative -FilePath $exe -ArgumentList @('-RemoveDefinitions', '-DynamicSignatures') -TimeoutSec 300
         Write-UFLog -Level Debug -Message ("RemoveDefinitions exit {0}" -f $r.ExitCode)
     }
-    Invoke-UFStep -Description 'update Defender security intelligence (MpCmdRun -SignatureUpdate, then -MMPC if needed)' -Action {
-        $r = Invoke-UFNative -FilePath $exe -ArgumentList @('-SignatureUpdate') -TimeoutSec 900
-        if ($r.ExitCode -ne 0) {
-            Write-UFLog -Level Warn -Message ("Signature update through the configured source failed ({0}); trying the Microsoft Malware Protection Center." -f $r.ExitHex)
-            $r = Invoke-UFNative -FilePath $exe -ArgumentList @('-SignatureUpdate', '-MMPC') -TimeoutSec 900
+    $state = @{ Error = $null; Note = $null }
+    Invoke-UFStep -Description 'update Defender security intelligence (MpCmdRun -SignatureUpdate, then -MMPC, then Microsoft Update)' -Action {
+        $attempts = @(
+            @{ Name = 'the configured source'; Args = @('-SignatureUpdate') }
+            @{ Name = 'the Microsoft Malware Protection Center'; Args = @('-SignatureUpdate', '-MMPC') }
+            @{ Name = 'Microsoft Update'; Cmdlet = $true }
+        )
+        foreach ($a in $attempts) {
+            if ($a.Cmdlet) {
+                if (-not (Get-Command -Name Update-MpSignature -ErrorAction SilentlyContinue)) { continue }
+                try { Update-MpSignature -UpdateSource MicrosoftUpdateServer -ErrorAction Stop; $state.Error = $null; return }
+                catch {
+                    $code = Get-UFMpUpdateCode -Text $_.Exception.Message
+                    $hr = '0x{0:X8}' -f [int] $_.Exception.HResult
+                    # Generic .NET and CIM wrapper codes say nothing; keep only update, Win32 and Defender codes.
+                    if (-not $code -and $hr -match '^0x80(07|24|50|51)') { $code = $hr }
+                    $state.Error = [pscustomobject]@{ Source = $a.Name; Code = $code; Text = $_.Exception.Message.Trim() }
+                }
+            } else {
+                $r = Invoke-UFNative -FilePath $exe -ArgumentList $a.Args -TimeoutSec 900
+                if ($r.ExitCode -eq 0) { $state.Error = $null; return }
+                $code = Get-UFMpUpdateCode -Text ($r.Output + ' ' + $r.Error)
+                $state.Error = [pscustomobject]@{ Source = $a.Name; Code = $code; Text = ('MpCmdRun exit {0}' -f $r.ExitHex) }
+            }
+            # Defender (or Windows Update) may be updating at the same moment; then the update lands anyway.
+            if (Test-UFDefenderSignatureNewer -Before $before) { $state.Note = 'An update that was already running finished.'; $state.Error = $null; return }
+            Write-UFLog -Level Warn -Message ("Signature update through {0} failed ({1}{2})." -f $a.Name, $state.Error.Text, $(if ($state.Error.Code) { ', ' + $state.Error.Code } else { '' }))
+            if ($state.Error.Code -eq '0x80070652') {
+                Write-UFLog -Level Info -Message 'Another update is installing; waiting up to 3 minutes for it.'
+                for ($w = 0; $w -lt 18; $w++) {
+                    Start-Sleep -Seconds 10
+                    if (Test-UFDefenderSignatureNewer -Before $before) { $state.Note = 'The update that was already running finished.'; $state.Error = $null; return }
+                }
+            }
         }
-        if ($r.ExitCode -ne 0) { throw ("Defender could not update its security intelligence (exit {0}). Check the network and proxy, then run the update scan again." -f $r.ExitHex) }
+    }
+    if ($state.Error) {
+        $e = $state.Error
+        $why = 'Check the network and proxy, then run the update scan again.'
+        if ($e.Code) {
+            $info = Get-UFErrorInfo -Code $e.Code
+            $why = '{0} {1}: {2}' -f $e.Code, $info.Name, $(if ($info.Cause) { $info.Cause } else { $info.Meaning })
+        }
+        throw ("Defender could not update its security intelligence through any source (last: {0}, {1}). {2}" -f $e.Source, $e.Text, $why)
     }
     if ($script:UFDryRun) { return 'Would clear the cached signatures and update Defender.' }
     $after = $null
     try { $after = (Get-MpComputerStatus -ErrorAction Stop).AntivirusSignatureVersion } catch { Write-UFLog -Level Debug -Message "Defender status unavailable: $_" }
-    if ($before -and $after) { return ('Defender security intelligence updated: {0} -> {1}.' -f $before, $after) }
-    'Defender security intelligence updated.'
+    $note = if ($state.Note) { ' ' + $state.Note } else { '' }
+    if ($before -and $after) { return ('Defender security intelligence updated: {0} -> {1}.{2}' -f $before, $after, $note) }
+    'Defender security intelligence updated.' + $note
+}
+
+function Get-UFMpUpdateCode {
+    <#
+    .SYNOPSIS
+    The HRESULT in MpCmdRun or Update-MpSignature output ("Signature update failed with hr: 0x80070652"). MpCmdRun's
+    own exit code is only 2 for any failure. Pure, so it is unit-tested.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()] [AllowEmptyString()] [string] $Text)
+    if (-not $Text) { return $null }
+    if ($Text -match '(?i)\bhr\s*[:=]\s*(0x[0-9a-f]{8})') { return $Matches[1].ToUpperInvariant() -replace '^0X', '0x' }
+    if ($Text -match '(?i)\b(0x80[0-9a-f]{6})\b') { return $Matches[1].ToUpperInvariant() -replace '^0X', '0x' }
+    # Some messages carry the HRESULT as a signed number (-2147023278 is 0x80070652).
+    if ($Text -match '(?<![0-9])(-214\d{7})(?![0-9])') { return ('0x{0:X8}' -f [int] $Matches[1]) }
+    $null
+}
+
+function Test-UFDefenderSignatureNewer {
+    [CmdletBinding()]
+    param([AllowNull()] [string] $Before)
+    if (-not $Before -or -not (Get-Command -Name Get-MpComputerStatus -ErrorAction SilentlyContinue)) { return $false }
+    try {
+        $now = (Get-MpComputerStatus -ErrorAction Stop).AntivirusSignatureVersion
+        return [bool] ($now -and ([version] $now -gt [version] $Before))
+    } catch { return $false }
 }

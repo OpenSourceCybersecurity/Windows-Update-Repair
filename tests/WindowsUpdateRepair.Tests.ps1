@@ -679,6 +679,17 @@ Describe 'Error text from exception chains' {
     }
 }
 
+Describe 'Defender update failures' {
+    It 'reads the HRESULT from MpCmdRun output, whose exit code is only 2' {
+        $out = "Signature update started . . .`r`nService Version: 4.18.26110.10`r`nERROR: Signature Update failed with hr: 0x80070652"
+        Get-UFMpUpdateCode -Text $out | Should -Be '0x80070652'
+        Get-UFMpUpdateCode -Text 'Update failed: 0x8024402c' | Should -Be '0x8024402C'
+        Get-UFMpUpdateCode -Text 'failed with -2147023278' | Should -Be '0x80070652'
+        Get-UFMpUpdateCode -Text 'Signature update started . . .' | Should -BeNullOrEmpty
+        Get-UFMpUpdateCode -Text $null | Should -BeNullOrEmpty
+    }
+}
+
 Describe 'Pending restart details' {
     It 'counts files in PendingFileRenameOperations, not half entries' {
         Get-UFPendingRenameCount -Value @('\??\C:\a.tmp') | Should -Be 1
