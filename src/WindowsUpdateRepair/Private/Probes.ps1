@@ -618,40 +618,56 @@ function Get-UFBootPartitionState {
     [pscustomobject]@{ Kind = if ($esp.GptType) { 'EFI' } else { 'System Reserved' }; SizeBytes = [int64] $vol.Size; FreeBytes = [int64] $vol.SizeRemaining }
 }
 
+# setuperr.log lines that show up on every healthy install or upgrade and mean nothing for update failures.
+$script:UFSetupBenign = '(?i)winre|reagent|SPRemoveUpgradeRegTree'
+
 function ConvertFrom-UFSetupLog {
     <#
     .SYNOPSIS
     Pulls error codes (including 0xC1900101-0x4000D style extended codes) from Windows Setup logs. Pure.
+    .PARAMETER Strict
+    Only count setup result codes (0xC19xxxxx and extended pairs). Used for C:\Windows\Panther, which also holds
+    the logs of a successful installation, full of harmless errors with ordinary Win32 codes.
     #>
     [CmdletBinding()]
-    param([AllowEmptyCollection()] [string[]] $Lines = @())
+    param([AllowEmptyCollection()] [string[]] $Lines = @(), [switch] $Strict)
     $codes = @{}
     $samples = @()
     foreach ($l in $Lines) {
+        if ($l -match $script:UFSetupBenign) { continue }
         if ($l -match '(0x[0-9A-Fa-f]{8})\s*-\s*(0x[0-9A-Fa-f]{4,8})') {
             $k = ('{0} - 0x{1}' -f (ConvertTo-UFErrorCode -Code $Matches[1]), $Matches[2].Substring(2).ToUpperInvariant())
             $codes[$k] = 1 + [int] $codes[$k]
-        } elseif ($l -match '(?i)\b(error|fail)' -and $l -match '(0x[Cc]19[0-9A-Fa-f]{5}|0x8007[0-9A-Fa-f]{4}|0x800[Ff][0-9A-Fa-f]{4})') {
+        } elseif ($l -match '(?i)\b(error|fail)' -and $l -match '(0x[Cc]19[0-9A-Fa-f]{5})') {
+            $k = ConvertTo-UFErrorCode -Code $Matches[1]
+            $codes[$k] = 1 + [int] $codes[$k]
+        } elseif (-not $Strict -and $l -match '(?i)\b(error|fail)' -and $l -match '(0x8007[0-9A-Fa-f]{4}|0x800[Ff][0-9A-Fa-f]{4})') {
             $k = ConvertTo-UFErrorCode -Code $Matches[1]
             $codes[$k] = 1 + [int] $codes[$k]
         }
         if ($l -match '(?i)\berror\b' -and $samples.Count -lt 5) { $samples += $l.Trim() }
     }
+    if (-not $codes.Count) { $samples = @() }
     [pscustomobject]@{ Codes = $codes; Samples = $samples }
 }
 
 function Get-UFSetupState {
     [CmdletBinding()]
     param()
+    # $WINDOWS.~BT only exists around an upgrade attempt; Windows\Panther also keeps the logs of the original
+    # installation, so only setup result codes count there.
     $logs = @(
-        (Join-Path $env:SystemDrive '$WINDOWS.~BT\Sources\Panther\setuperr.log')
-        (Join-Path $env:windir 'Panther\setuperr.log')
-        (Join-Path $env:windir 'Panther\NewOs\Panther\setuperr.log')
-    ) | Where-Object { Test-Path -LiteralPath $_ }
-    $recent = @($logs | Where-Object { (Get-Item -LiteralPath $_).LastWriteTime -gt (Get-Date).AddDays(-30) })
-    if (-not $recent) { return $null }
-    $lines = @()
-    foreach ($l in $recent) { $lines += @(Get-Content -LiteralPath $l -Tail 400 -ErrorAction SilentlyContinue) }
-    $parsed = ConvertFrom-UFSetupLog -Lines $lines
-    [pscustomobject]@{ Logs = $recent; Codes = $parsed.Codes; Samples = $parsed.Samples }
+        @{ Path = (Join-Path $env:SystemDrive '$WINDOWS.~BT\Sources\Panther\setuperr.log'); Strict = $false }
+        @{ Path = (Join-Path $env:SystemDrive '$WINDOWS.~BT\Sources\Rollback\setuperr.log'); Strict = $false }
+        @{ Path = (Join-Path $env:windir 'Panther\setuperr.log'); Strict = $true }
+        @{ Path = (Join-Path $env:windir 'Panther\NewOs\Panther\setuperr.log'); Strict = $true }
+    ) | Where-Object { (Test-Path -LiteralPath $_.Path) -and (Get-Item -LiteralPath $_.Path).LastWriteTime -gt (Get-Date).AddDays(-30) }
+    if (-not $logs) { return $null }
+    $codes = @{}; $samples = @()
+    foreach ($l in $logs) {
+        $parsed = ConvertFrom-UFSetupLog -Lines @(Get-Content -LiteralPath $l.Path -Tail 400 -ErrorAction SilentlyContinue) -Strict:$l.Strict
+        foreach ($k in $parsed.Codes.Keys) { $codes[$k] = [int] $codes[$k] + $parsed.Codes[$k] }
+        $samples += @($parsed.Samples)
+    }
+    [pscustomobject]@{ Logs = @($logs | ForEach-Object { $_.Path }); Codes = $codes; Samples = @($samples | Select-Object -First 5) }
 }

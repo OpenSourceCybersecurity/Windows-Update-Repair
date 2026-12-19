@@ -606,6 +606,19 @@ Describe 'Extra checks' {
         $p.Codes.Keys | Should -Contain '0xC1900101 - 0x4000D'
         Get-UFSetupPhase -Extended '0x4000D' | Should -Match 'Second boot'
     }
+    It 'ignores the harmless errors of a healthy installation log (seen on Server 2022)' {
+        $lines = @(
+            '2026-12-14 02:46:01, Error                        [setup.exe] Winre not found'
+            '2026-12-14 02:46:01, Error                        [setup.exe] winreFindOemWinRe failed: 0x2'
+            '2026-12-14 02:46:01, Error                        [setup.exe] FindWinReSourceImageAndPartition Error 0X2 while searching for OEM winre.wim'
+            '2026-12-14 02:46:02, Error                        SP     Failed to open key; hr = 0x80070002'
+        )
+        $p = ConvertFrom-UFSetupLog -Lines $lines -Strict
+        $p.Codes.Count | Should -Be 0
+        $p.Samples | Should -BeNullOrEmpty
+        (ConvertFrom-UFSetupLog -Lines $lines).Codes.Keys | Should -Contain '0x80070002'
+        (ConvertFrom-UFSetupLog -Lines @('2026-12-14 Error SP Setup failed: 0xC1900208') -Strict).Codes.Keys | Should -Contain '0xC1900208'
+    }
     It 'treats "do not connect" without WSUS as information only' {
         $policy = [pscustomobject]@{ UsesWsus = $false; WUServer = $null; UseWUServer = $null; NoAutoUpdate = $null; DisableWUAccess = $null; SetDisableUXWUAccess = $null; DoNotConnectToWU = 1; RepairContentServerSource = $null; PauseUpdatesExpiry = $null }
         $f = Invoke-UFAnalysis -Facts (New-TestFacts @{ Policy = $policy }) | Where-Object Id -EQ 'POLICY-DNC-NO-WSUS'
