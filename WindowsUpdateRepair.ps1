@@ -5,6 +5,7 @@ OS Windows Update Repair: diagnose and fix Windows Update.
 .DESCRIPTION
 Run with no switches to diagnose (read-only) and see the repair plan.
 Add -Fix to run the repairs the diagnosis calls for. Every reversible change is recorded so -Undo can put it back.
+Supported on Windows 11 and Windows Server 2022 or later. Older Windows is refused.
 
 .EXAMPLE
 .\WindowsUpdateRepair.ps1
@@ -19,8 +20,25 @@ Shows every step the repair would take without changing anything.
 Runs the recommended Safe and Standard repairs after asking once.
 
 .EXAMPLE
+.\WindowsUpdateRepair.ps1 -Fix -Only ManifestRepair
+Repairs broken or missing manifests and payloads in the component store. Reads CBS.log to find the damaged
+build, fetches the matching cumulative update from the Microsoft Update Catalog and repairs from it.
+
+.EXAMPLE
+.\WindowsUpdateRepair.ps1 -Fix -Only ManifestRepair -Source D:\Win11_24H2.iso -NoDownload
+Repairs the component store from an ISO (or a .wim, .esd, .msu, .cab or folder) without downloading anything.
+
+.EXAMPLE
 .\WindowsUpdateRepair.ps1 -Fix -Level Deep -Source D:\sources\install.wim:6 -Yes
 Runs every recommended repair including Deep ones, repairs the component store from local media, and doesn't ask.
+
+.EXAMPLE
+.\WindowsUpdateRepair.ps1 -Fix -Only InPlaceRepair -Source D:\Win11_24H2.iso
+Last resort: an in-place repair upgrade that keeps apps and files. Needs media of the same build and edition.
+
+.EXAMPLE
+.\WindowsUpdateRepair.ps1 -Fix -HideKB KB5040000
+Hides an update that keeps failing (usually a driver) so the rest can install.
 
 .EXAMPLE
 .\WindowsUpdateRepair.ps1 -Explain 0x800f0922
@@ -44,6 +62,8 @@ param(
     [Parameter(ParameterSetName = 'Fix')] [switch] $IgnorePendingReboot,
     [Parameter(ParameterSetName = 'Fix')] [switch] $NoRestorePoint,
     [Parameter(ParameterSetName = 'Fix')] [switch] $InstallUpdates,
+    [Parameter(ParameterSetName = 'Fix')] [switch] $NoDownload,
+    [Parameter(ParameterSetName = 'Fix')] [string[]] $HideKB = @(),
 
     [Parameter(ParameterSetName = 'Undo', Mandatory)] [switch] $Undo,
     [Parameter(ParameterSetName = 'Undo')] [string] $RunId,
@@ -71,7 +91,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # "powershell -File" passes "a,b" as one string; accept comma lists either way.
-foreach ($listParam in 'Explain', 'Only', 'Exclude', 'KB', 'ComputerName') {
+foreach ($listParam in 'Explain', 'Only', 'Exclude', 'KB', 'HideKB', 'ComputerName') {
     $v = Get-Variable -Name $listParam -ValueOnly -ErrorAction SilentlyContinue
     if ($v) { Set-Variable -Name $listParam -Value @($v -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 }
@@ -82,6 +102,20 @@ function Assert-Admin {
     if (-not (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         Write-Host 'Run this from an elevated PowerShell (Run as administrator).' -ForegroundColor Red
         exit 2
+    }
+}
+
+function Assert-Supported {
+    $module = Get-Module WindowsUpdateRepair
+    $why = & $module {
+        if (-not (Test-UFIsWindows)) { return 'This tool runs on Windows 11 and Windows Server 2022 or later only.' }
+        $s = Test-UFSupportedPlatform -Platform (Get-UFPlatform)
+        if (-not $s.Supported) { return $s.Reason }
+        $null
+    }
+    if ($why) {
+        Write-Host $why -ForegroundColor Red
+        exit 3
     }
 }
 
@@ -96,7 +130,11 @@ switch ($PSCmdlet.ParameterSetName) {
             if ($_.Repairs) { Write-Host ("  Repairs:  {0}" -f ($_.Repairs -join ', ')) -ForegroundColor Cyan }
             foreach ($a in $_.Advice) { Write-Host ("  > {0}" -f $a) -ForegroundColor DarkYellow }
             Write-Host ("  More:     {0}" -f $_.Reference) -ForegroundColor DarkGray
-            if ($_.Repairs) { Write-Host ("  Run:      .\WindowsUpdateRepair.ps1 -Fix -Only {0}" -f ($_.Repairs -join ',')) -ForegroundColor DarkGray }
+            if ($_.Repairs -contains 'HideUpdate') {
+                Write-Host '  Run:      .\WindowsUpdateRepair.ps1 -Fix -HideKB <KB number of the failing update>' -ForegroundColor DarkGray
+            } elseif ($_.Repairs) {
+                Write-Host ("  Run:      .\WindowsUpdateRepair.ps1 -Fix -Only {0}" -f ($_.Repairs -join ',')) -ForegroundColor DarkGray
+            }
         }
         Write-Host ''
         return
@@ -107,12 +145,14 @@ switch ($PSCmdlet.ParameterSetName) {
     }
     'Undo' {
         if ($ListRuns) { Undo-WindowsUpdateRepair -List | Format-Table -AutoSize; return }
+        Assert-Supported
         Assert-Admin
         $r = Undo-WindowsUpdateRepair -RunId $RunId -DryRun:$DryRun -Force:$Yes
         $r | Format-Table Type, RepairId, Status, Message -AutoSize -Wrap
         return
     }
     'Install' {
+        Assert-Supported
         Assert-Admin
         Install-PendingWindowsUpdate -KB $KB -DryRun:$DryRun -Force:$Yes | Format-Table -AutoSize -Wrap
         return
@@ -125,10 +165,12 @@ switch ($PSCmdlet.ParameterSetName) {
         return
     }
     'Fix' {
+        Assert-Supported
         Assert-Admin
         $p = @{
             Level = $Level; Only = $Only; Exclude = $Exclude; All = $All; DryRun = $DryRun
             IgnorePendingReboot = $IgnorePendingReboot; NoRestorePoint = $NoRestorePoint; SkipNetwork = $SkipNetwork; Force = $Yes
+            NoDownload = $NoDownload; HideKB = $HideKB
         }
         if ($Source) { $p.Source = $Source }
         if ($ReportPath) { $p.ReportPath = $ReportPath }
@@ -145,6 +187,7 @@ switch ($PSCmdlet.ParameterSetName) {
         return
     }
     default {
+        Assert-Supported
         $rp = $ReportPath
         if (-not $rp) { $rp = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'WindowsUpdateRepair\reports' }
         $report = Test-WindowsUpdateHealth -SkipNetwork:$SkipNetwork -ReportPath $rp

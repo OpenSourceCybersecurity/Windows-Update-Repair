@@ -21,7 +21,7 @@ function Test-WindowsUpdateHealth {
         [string] $ReportPath,
         [switch] $Quiet
     )
-    Assert-UFWindows
+    [void] (Assert-UFSupportedPlatform)
     $prevQuiet = $script:UFState.Quiet
     $script:UFState.Quiet = [bool] $Quiet
     try {
@@ -66,15 +66,19 @@ function Repair-WindowsUpdate {
         [switch] $NoVerify,
         [switch] $SkipNetwork,
         [switch] $Force,
-        [string] $ReportPath
+        [string] $ReportPath,
+        [switch] $NoDownload,
+        [string[]] $HideKB = @()
     )
-    Assert-UFWindows
+    [void] (Assert-UFSupportedPlatform)
     if (-not (Test-UFIsAdmin)) { throw 'Repairs need administrator rights. Start PowerShell with "Run as administrator".' }
     if ($WhatIfPreference) { $DryRun = $true }
     if ($Source) {
         $srcPath = $Source -replace '^(?i)(wim|esd):', '' -replace ':\d+$', ''
         if (-not (Test-Path -LiteralPath $srcPath)) { throw "Repair source not found: $srcPath" }
     }
+    $HideKB = @($HideKB | ForEach-Object { if ($_ -match '^\d+$') { "KB$_" } else { $_.ToUpperInvariant() } })
+    if ($HideKB -and -not $Only) { $Only = @('HideUpdate') }
 
     $runDir = Initialize-UFRun
     $script:UFDryRun = [bool] $DryRun
@@ -94,7 +98,7 @@ function Repair-WindowsUpdate {
         }
 
         $results = New-Object System.Collections.ArrayList
-        $context = @{ Source = $Source; RebootNeeded = $false; Scan = $null }
+        $context = @{ Source = $Source; RebootNeeded = $false; Scan = $null; Facts = $facts; NoDownload = [bool] $NoDownload; HideKb = $HideKB }
         $realRepairs = @($plan.Selected | Where-Object { $_.Id -ne 'Rescan' })
         if (-not $realRepairs) {
             Write-UFLog -Level Ok -Message 'Nothing to repair at this level.'
@@ -141,6 +145,9 @@ function Repair-WindowsUpdate {
         $after | Add-Member -NotePropertyName RunFolder -NotePropertyValue $runDir -Force
         $after | Add-Member -NotePropertyName RebootNeeded -NotePropertyValue ([bool] ($context.RebootNeeded -or ($plan.Selected | Where-Object { $_.Reboot }))) -Force
         $after | Add-Member -NotePropertyName DryRun -NotePropertyValue ([bool] $DryRun) -Force
+        $details = [ordered]@{}
+        foreach ($k in 'ManifestFound', 'ManifestRemaining', 'SetupDiag') { if ($context.ContainsKey($k)) { $details[$k] = $context[$k] } }
+        $after | Add-Member -NotePropertyName RepairDetails -NotePropertyValue ([pscustomobject]$details) -Force
 
         $outDir = $runDir
         if ($ReportPath) { $outDir = $ReportPath }
@@ -162,6 +169,7 @@ function Repair-WindowsUpdate {
         $after
     } finally {
         $script:UFDryRun = $false
+        Dismount-UFIsos
     }
 }
 
@@ -184,7 +192,7 @@ function Undo-WindowsUpdateRepair {
         [switch] $DryRun,
         [switch] $Force
     )
-    Assert-UFWindows
+    [void] (Assert-UFSupportedPlatform)
     $runs = @(Get-UFRunList)
     if ($List) { return $runs }
     if (-not (Test-UFIsAdmin)) { throw 'Undo needs administrator rights.' }
@@ -266,7 +274,7 @@ function Install-PendingWindowsUpdate {
         [switch] $DryRun,
         [switch] $Force
     )
-    Assert-UFWindows
+    [void] (Assert-UFSupportedPlatform)
     if (-not (Test-UFIsAdmin)) { throw 'Installing updates needs administrator rights.' }
     $criteria = "IsInstalled=0 and IsHidden=0 and Type='Software'"
     if ($IncludeDrivers) { $criteria = 'IsInstalled=0 and IsHidden=0' }
@@ -341,12 +349,16 @@ function Invoke-WindowsUpdateFleet {
         param($ModuleCode, $DoRepair, $RepairLevel, $IsDryRun, $NoNet)
         $m = New-Module -Name WindowsUpdateRepairRemote -ScriptBlock ([scriptblock]::Create($ModuleCode))
         Import-Module $m -DisableNameChecking
-        if ($DoRepair) {
-            $r = Repair-WindowsUpdate -Level $RepairLevel -DryRun:$IsDryRun -Force -SkipNetwork:$NoNet -Confirm:$false 6>$null
-        } else {
-            $r = Test-WindowsUpdateHealth -Quiet -SkipNetwork:$NoNet
+        try {
+            if ($DoRepair) {
+                $r = Repair-WindowsUpdate -Level $RepairLevel -DryRun:$IsDryRun -Force -SkipNetwork:$NoNet -Confirm:$false 6>$null
+            } else {
+                $r = Test-WindowsUpdateHealth -Quiet -SkipNetwork:$NoNet
+            }
+            $r | ConvertTo-Json -Depth 8 -Compress
+        } catch {
+            @{ Verdict = 'Unsupported'; Findings = @(); Error = $_.Exception.Message } | ConvertTo-Json -Compress
         }
-        $r | ConvertTo-Json -Depth 8 -Compress
     }
     $icm = @{ ComputerName = $ComputerName; ScriptBlock = $remote; ArgumentList = @($code, [bool] $Repair, $Level, [bool] $DryRun, [bool] $SkipNetwork); ThrottleLimit = $ThrottleLimit; ErrorAction = 'SilentlyContinue'; ErrorVariable = 'remoteErrors' }
     if ($Credential) { $icm.Credential = $Credential }
@@ -364,7 +376,7 @@ function Invoke-WindowsUpdateFleet {
                     VerdictBefore = $(if ($rep.PSObject.Properties['VerdictBefore']) { $rep.VerdictBefore } else { $null })
                     Critical = @($rep.Findings | Where-Object { $_.Severity -eq 'Critical' }).Count
                     Warnings = @($rep.Findings | Where-Object { $_.Severity -eq 'Warning' }).Count
-                    TopIssues = ($top -join ' | '); Error = $null })
+                    TopIssues = ($top -join ' | '); Error = $(if ($rep.PSObject.Properties['Error']) { $rep.Error } else { $null }) })
         } catch {
             [void] $rows.Add([pscustomobject]@{ ComputerName = $pc; Reachable = $true; Verdict = 'Unknown'; VerdictBefore = $null; Critical = $null; Warnings = $null; TopIssues = $null; Error = "Bad result: $_" })
         }

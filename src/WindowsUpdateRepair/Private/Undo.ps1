@@ -138,6 +138,33 @@ function Invoke-UFUndoChange {
             }
             return "Restored WinHTTP proxy $($Change.Server)."
         }
+        'FileBackup' {
+            if (-not (Test-Path -LiteralPath $Change.Backup)) { return "Backup $($Change.Backup) is gone; skipped." }
+            Invoke-UFStep -Description ("restore {0} from the backup" -f $Change.Path) -Action { Copy-Item -LiteralPath $Change.Backup -Destination $Change.Path -Force -ErrorAction Stop }
+            return "Restored $($Change.Path)."
+        }
+        'TaskEnabled' {
+            Invoke-UFStep -Description ("disable task {0}{1} again" -f $Change.Path, $Change.Name) -Action { Disable-ScheduledTask -TaskPath $Change.Path -TaskName $Change.Name -ErrorAction Stop | Out-Null }
+            return "Disabled $($Change.Path)$($Change.Name) again."
+        }
+        'CertAdded' {
+            $n = 0
+            Invoke-UFStep -Description ("remove {0} root certificate(s) the repair added" -f @($Change.Thumbprints).Count) -Action {
+                foreach ($t in @($Change.Thumbprints)) {
+                    $c = Join-Path $Change.Store $t
+                    if (Test-Path -LiteralPath $c) { Remove-Item -LiteralPath $c -Force -ErrorAction Stop; $n++ }
+                }
+            }
+            return "Removed $n added root certificate(s)."
+        }
+        'UpdateHidden' {
+            Invoke-UFStep -Description ("unhide update {0}" -f $Change.Title) -Action {
+                $session = New-Object -ComObject 'Microsoft.Update.Session'
+                $res = $session.CreateUpdateSearcher().Search("UpdateID='$($Change.UpdateId)' and IsHidden=1")
+                foreach ($u in $res.Updates) { $u.IsHidden = $false }
+            }
+            return "Unhid $($Change.Title)."
+        }
         default { return "Unknown change type $($Change.Type); skipped." }
     }
 }

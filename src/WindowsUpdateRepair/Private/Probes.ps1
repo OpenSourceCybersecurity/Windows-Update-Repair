@@ -338,12 +338,15 @@ function Get-UFComponentStoreState {
     }
     $cbs = Join-Path $env:windir 'Logs\CBS\CBS.log'
     $markers = @()
+    $damage = $null
     if (Test-Path -LiteralPath $cbs) {
         try {
-            $markers = Find-UFCbsCorruption -Lines (Read-UFFileTail -Path $cbs -MaxBytes 8MB)
+            $lines = Read-UFFileTail -Path $cbs -MaxBytes 16MB
+            $markers = Find-UFCbsCorruption -Lines $lines
+            $damage = Get-UFCbsDamage -Lines $lines
         } catch { Write-UFLog -Level Debug -Message "CBS.log read failed: $_" }
     }
-    [pscustomobject]@{ DismHealth = $dismState; DismExit = $dismExit; CbsMarkers = @($markers) }
+    [pscustomobject]@{ DismHealth = $dismState; DismExit = $dismExit; CbsMarkers = @($markers); Damage = $damage }
 }
 
 function ConvertFrom-UFDismHealth {
@@ -428,7 +431,8 @@ function Get-UFFacts {
     #>
     [CmdletBinding()]
     param([switch] $SkipNetwork, [switch] $SkipDism, [int] $Days = 30)
-    $facts = [ordered]@{ CollectedUtc = (Get-Date).ToUniversalTime().ToString('o'); ProbeErrors = @() }
+    $facts = [ordered]@{ CollectedUtc = (Get-Date).ToUniversalTime().ToString('o'); ProbeErrors = @(); Platform = $null }
+    try { $facts.Platform = Get-UFPlatform } catch { Write-UFLog -Level Debug -Message "Platform read failed: $_" }
     $steps = [ordered]@{
         Os         = { Get-UFOsInfo }
         Services   = { @(Get-UFServiceState) }
@@ -441,6 +445,13 @@ function Get-UFFacts {
         Store      = { Get-UFComponentStoreState -SkipDism:$SkipDism }
         Security   = { @(Get-UFSecurityProducts) }
         Recovery   = { Get-UFRecoveryState }
+        Packages   = { if ($SkipDism) { $null } else { @(Get-UFPackageState) } }
+        Hosts      = { Get-UFHostsState }
+        Tls        = { Get-UFTlsState }
+        Tasks      = { @(Get-UFUpdateTaskState) }
+        ServiceReg = { @(Get-UFServiceRegistryState) }
+        BootPart   = { Get-UFBootPartitionState }
+        Setup      = { Get-UFSetupState }
     }
     foreach ($name in $steps.Keys) {
         Write-UFLog -Level Step -Message ("Checking {0}" -f $name.ToLowerInvariant())
@@ -459,4 +470,145 @@ function Get-UFFacts {
         }
     }
     [pscustomobject]$facts
+}
+
+# ---------------------------------------------------------------- extra probes for common real-world causes
+
+$script:UFUpdateHostPattern = '(?i)(^|\.)(windowsupdate\.com|windowsupdate\.microsoft\.com|update\.microsoft\.com|delivery\.mp\.microsoft\.com|dl\.delivery\.mp\.microsoft\.com|download\.microsoft\.com|ctldl\.windowsupdate\.com|catalog\.update\.microsoft\.com|wustat\.windows\.com|ntservicepack\.microsoft\.com|go\.microsoft\.com|msftconnecttest\.com|sls\.update\.microsoft\.com|fe2\.update\.microsoft\.com|fe3\.delivery\.mp\.microsoft\.com|tsfe\.trafficshaping\.dsp\.mp\.microsoft\.com)$'
+
+$script:UFServiceRegistrySpec = @(
+    @{ Name = 'wuauserv';         Group = 'netsvcs';        Dll = 'wuaueng.dll' }
+    @{ Name = 'BITS';             Group = 'netsvcs';        Dll = 'qmgr.dll' }
+    @{ Name = 'UsoSvc';           Group = 'netsvcs';        Dll = 'usosvc.dll' }
+    @{ Name = 'CryptSvc';         Group = 'NetworkService'; Dll = 'cryptsvc.dll' }
+    @{ Name = 'TrustedInstaller'; Group = $null;            Dll = $null; Exe = 'servicing\TrustedInstaller.exe' }
+)
+
+function ConvertFrom-UFHosts {
+    <#
+    .SYNOPSIS
+    Finds active hosts-file entries that redirect Windows Update hosts. Pure, so it is unit-tested.
+    #>
+    [CmdletBinding()]
+    param([AllowEmptyCollection()] [string[]] $Lines = @())
+    $hits = @()
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $l = $Lines[$i]
+        $body = ($l -split '#', 2)[0].Trim()
+        if (-not $body) { continue }
+        $parts = $body -split '\s+'
+        if ($parts.Count -lt 2) { continue }
+        foreach ($h in $parts[1..($parts.Count - 1)]) {
+            if ($h -match $script:UFUpdateHostPattern) { $hits += [pscustomobject]@{ Line = $i + 1; Text = $l.Trim(); Host = $h; Address = $parts[0] }; break }
+        }
+    }
+    $hits
+}
+
+function Get-UFHostsState {
+    [CmdletBinding()]
+    param()
+    $path = Join-Path $env:windir 'System32\drivers\etc\hosts'
+    if (-not (Test-Path -LiteralPath $path)) { return [pscustomobject]@{ Path = $path; Entries = @() } }
+    [pscustomobject]@{ Path = $path; Entries = @(ConvertFrom-UFHosts -Lines (Get-Content -LiteralPath $path -ErrorAction Stop)) }
+}
+
+function Get-UFTlsState {
+    <#
+    .SYNOPSIS
+    Reads the SChannel and WinHTTP settings that can switch off TLS 1.2/1.3 for Windows Update.
+    #>
+    [CmdletBinding()]
+    param()
+    $base = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols'
+    $state = [ordered]@{}
+    foreach ($v in 'TLS 1.2', 'TLS 1.3') {
+        $k = Join-Path $base "$v\Client"
+        $state[$v] = [pscustomobject]@{
+            Enabled = Get-UFRegistryValue -Path $k -Name 'Enabled'
+            DisabledByDefault = Get-UFRegistryValue -Path $k -Name 'DisabledByDefault'
+        }
+    }
+    $state.WinHttpDefaultSecureProtocols = Get-UFRegistryValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp' -Name 'DefaultSecureProtocols'
+    [pscustomobject]$state
+}
+
+function Get-UFUpdateTaskState {
+    [CmdletBinding()]
+    param()
+    if (-not (Get-Command -Name Get-ScheduledTask -ErrorAction SilentlyContinue)) { return @() }
+    @(foreach ($p in '\Microsoft\Windows\UpdateOrchestrator\', '\Microsoft\Windows\WindowsUpdate\', '\Microsoft\Windows\WaaSMedic\') {
+            Get-ScheduledTask -TaskPath $p -ErrorAction SilentlyContinue | ForEach-Object {
+                [pscustomobject]@{ Path = $_.TaskPath; Name = $_.TaskName; State = [string] $_.State }
+            }
+        })
+}
+
+function Get-UFServiceRegistryState {
+    [CmdletBinding()]
+    param()
+    foreach ($s in $script:UFServiceRegistrySpec) {
+        $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$($s.Name)"
+        $image = Get-UFRegistryValue -Path $key -Name 'ImagePath'
+        $dll = Get-UFRegistryValue -Path (Join-Path $key 'Parameters') -Name 'ServiceDll'
+        $dllPath = if ($dll) { [Environment]::ExpandEnvironmentVariables($dll) } else { $null }
+        [pscustomobject]@{
+            Name = $s.Name; KeyExists = (Test-Path $key); ImagePath = $image; ServiceDll = $dll
+            ServiceDllExists = if ($dllPath) { Test-Path -LiteralPath $dllPath } else { $null }
+            ExpectedGroup = $s.Group; ExpectedDll = $s.Dll; ExpectedExe = $s.Exe
+        }
+    }
+}
+
+function Get-UFBootPartitionState {
+    <#
+    .SYNOPSIS
+    Free space on the EFI system partition (or MBR System Reserved). Too little causes 0x800F0922.
+    #>
+    [CmdletBinding()]
+    param()
+    if (-not (Get-Command -Name Get-Partition -ErrorAction SilentlyContinue)) { return $null }
+    $esp = Get-Partition -ErrorAction SilentlyContinue | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' -or ($_.IsActive -and $_.IsSystem) } | Select-Object -First 1
+    if (-not $esp) { return $null }
+    $vol = $esp | Get-Volume -ErrorAction SilentlyContinue
+    if (-not $vol) { return $null }
+    [pscustomobject]@{ Kind = if ($esp.GptType) { 'EFI' } else { 'System Reserved' }; SizeBytes = [int64] $vol.Size; FreeBytes = [int64] $vol.SizeRemaining }
+}
+
+function ConvertFrom-UFSetupLog {
+    <#
+    .SYNOPSIS
+    Pulls error codes (including 0xC1900101-0x4000D style extended codes) from Windows Setup logs. Pure.
+    #>
+    [CmdletBinding()]
+    param([AllowEmptyCollection()] [string[]] $Lines = @())
+    $codes = @{}
+    $samples = @()
+    foreach ($l in $Lines) {
+        if ($l -match '(0x[0-9A-Fa-f]{8})\s*-\s*(0x[0-9A-Fa-f]{4,8})') {
+            $k = ('{0} - 0x{1}' -f (ConvertTo-UFErrorCode -Code $Matches[1]), $Matches[2].Substring(2).ToUpperInvariant())
+            $codes[$k] = 1 + [int] $codes[$k]
+        } elseif ($l -match '(?i)\b(error|fail)' -and $l -match '(0x[Cc]19[0-9A-Fa-f]{5}|0x8007[0-9A-Fa-f]{4}|0x800[Ff][0-9A-Fa-f]{4})') {
+            $k = ConvertTo-UFErrorCode -Code $Matches[1]
+            $codes[$k] = 1 + [int] $codes[$k]
+        }
+        if ($l -match '(?i)\berror\b' -and $samples.Count -lt 5) { $samples += $l.Trim() }
+    }
+    [pscustomobject]@{ Codes = $codes; Samples = $samples }
+}
+
+function Get-UFSetupState {
+    [CmdletBinding()]
+    param()
+    $logs = @(
+        (Join-Path $env:SystemDrive '$WINDOWS.~BT\Sources\Panther\setuperr.log')
+        (Join-Path $env:windir 'Panther\setuperr.log')
+        (Join-Path $env:windir 'Panther\NewOs\Panther\setuperr.log')
+    ) | Where-Object { Test-Path -LiteralPath $_ }
+    $recent = @($logs | Where-Object { (Get-Item -LiteralPath $_).LastWriteTime -gt (Get-Date).AddDays(-30) })
+    if (-not $recent) { return $null }
+    $lines = @()
+    foreach ($l in $recent) { $lines += @(Get-Content -LiteralPath $l -Tail 400 -ErrorAction SilentlyContinue) }
+    $parsed = ConvertFrom-UFSetupLog -Lines $lines
+    [pscustomobject]@{ Logs = $recent; Codes = $parsed.Codes; Samples = $parsed.Samples }
 }

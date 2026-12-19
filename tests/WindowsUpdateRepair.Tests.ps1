@@ -4,7 +4,7 @@
 BeforeAll {
     $root = Join-Path (Split-Path -Parent $PSScriptRoot) 'src/WindowsUpdateRepair'
     $script:UFVersion = 'test'
-    foreach ($f in 'Core', 'ErrorCodes', 'Probes', 'Analyzers', 'Repairs', 'Undo', 'Report') {
+    foreach ($f in 'Core', 'Platform', 'ErrorCodes', 'ErrorNames', 'Probes', 'Cbs', 'Source', 'Analyzers', 'Repairs', 'AdvancedRepairs', 'Undo', 'Report') {
         . (Join-Path $root "Private/$f.ps1")
     }
     . (Join-Path $root 'Public/Public.ps1')
@@ -51,11 +51,11 @@ Describe 'Error code normalisation' {
 }
 
 Describe 'Error catalog' {
-    It 'knows 0x800F081F and recommends DismRestore' {
+    It 'knows 0x800F081F and recommends ManifestRepair' {
         $i = Get-UFErrorInfo -Code '0x800f081f'
         $i.Known | Should -BeTrue
         $i.Name | Should -Be 'CBS_E_SOURCE_MISSING'
-        $i.Repairs | Should -Contain 'DismRestore'
+        $i.Repairs | Should -Contain 'ManifestRepair'
     }
     It 'decodes unknown Windows Update agent codes by facility' {
         $i = Get-UFErrorInfo -Code '0x80249999'
@@ -108,7 +108,7 @@ Describe 'Analysis' {
         $f | Should -Not -BeNullOrEmpty
         $f.Evidence[0] | Should -Match 'Seen 2 time'
         $plan = Get-UFRepairPlan -Findings $findings
-        $plan.Selected.Id | Should -Contain 'DismRestore'
+        $plan.Selected.Id | Should -Contain 'ManifestRepair'
         $plan.Selected.Id | Should -Contain 'Sfc'
         $plan.Selected[-1].Id | Should -Be 'Rescan'
     }
@@ -245,5 +245,260 @@ Describe 'HTML report' {
         $html = ConvertTo-UFHtml -Report $r
         $html | Should -Not -Match '<script>alert'
         $html | Should -Match '&lt;script&gt;'
+    }
+}
+
+Describe 'Supported platforms' {
+    It 'accepts <Name>' -ForEach @(
+        @{ Name = 'Windows 11 21H2'; Build = 22000; Type = 'Client' }
+        @{ Name = 'Windows 11 24H2'; Build = 26100; Type = 'Client' }
+        @{ Name = 'Windows Server 2022'; Build = 20348; Type = 'Server' }
+        @{ Name = 'Windows Server 2025 Core'; Build = 26100; Type = 'Server Core' }
+    ) {
+        (Test-UFSupportedPlatform -Platform ([pscustomobject]@{ Build = $Build; InstallType = $Type })).Supported | Should -BeTrue
+    }
+    It 'refuses <Name>' -ForEach @(
+        @{ Name = 'Windows 10 22H2'; Build = 19045; Type = 'Client' }
+        @{ Name = 'Windows Server 2019'; Build = 17763; Type = 'Server' }
+        @{ Name = 'Windows Server 2016'; Build = 14393; Type = 'Server' }
+    ) {
+        $r = Test-UFSupportedPlatform -Platform ([pscustomobject]@{ Build = $Build; InstallType = $Type })
+        $r.Supported | Should -BeFalse
+        $r.Reason | Should -Match 'Windows 11 and Windows Server 2022'
+    }
+}
+
+Describe 'CBS.log manifest analysis' {
+    BeforeAll {
+        $script:cbs = @(
+            '2026-12-01 10:00:00, Info  CBS    Checking System Update Readiness.'
+            '2026-12-01 10:00:00, Info  CBS    (p)	CSI Payload Corrupt	(n)	amd64_microsoft-windows-old_31bf3856ad364e35_10.0.26100.1000_none_aaaa\old.dll'
+            '2026-12-18 09:00:00, Info  CBS    Store corruption, manifest missing for package: Package_for_RollupFix~31bf3856ad364e35~amd64~~26100.2605.1.11'
+            '2026-12-18 10:00:00, Info  CBS    Checking System Update Readiness.'
+            '2026-12-18 10:05:00, Info  CBS    (p)	CSI Manifest Corrupt	(n)		wow64_microsoft-windows-audio-volumecontrol_31bf3856ad364e35_10.0.26100.2605_none_0123456789abcdef'
+            '2026-12-18 10:05:00, Info  CBS    Repair failed: Missing replacement manifest.'
+            '2026-12-18 10:05:01, Info  CBS    (p)	CSI Payload Corrupt	(n)		amd64_microsoft-windows-e..-modernappmgmtcsp_31bf3856ad364e35_10.0.26100.2605_none_1111\EnterpriseModernAppMgmtCSP.dll'
+            '2026-12-18 10:05:01, Info  CBS    (Fixed)'
+            '2026-12-18 10:05:02, Info  CBS    (p)	CBS MUM Missing	(n)		Package_for_KB5048667~31bf3856ad364e35~amd64~~26100.2605.1.11'
+            '2026-12-18 10:05:02, Info  CBS    Repair failed: Missing replacement mum/cat pair.'
+            '2026-12-18 10:06:00, Info  CBS    Summary:'
+            '2026-12-18 10:06:00, Info  CBS    Operation: Detect and Repair'
+            '2026-12-18 10:06:00, Info  CBS    Operation result: 0x800f081f'
+            '2026-12-18 10:06:00, Info  CBS    Total Detected Corruption:	3'
+            '2026-12-18 10:06:00, Info  CBS    	CSI Manifest Corruption:	1'
+            '2026-12-18 10:06:00, Info  CBS    	CSI Payload Corruption:	1'
+            '2026-12-18 10:06:00, Info  CBS    Total Repaired Corruption:	1'
+        )
+        $script:parsed = ConvertFrom-UFCbsLog -Lines $cbs
+    }
+    It 'reads only the latest scan for corruption entries' {
+        $parsed.Entries.Identity | Should -Not -Contain 'amd64_microsoft-windows-old_31bf3856ad364e35_10.0.26100.1000_none_aaaa\old.dll'
+    }
+    It 'finds a corrupt manifest with its build and UBR' {
+        $m = $parsed.Entries | Where-Object Kind -EQ 'ManifestCorrupt'
+        $m.Build | Should -Be 26100
+        $m.Ubr | Should -Be 2605
+        $m.Arch | Should -Be 'wow64'
+        $m.RepairFailed | Should -Match 'Missing replacement manifest'
+        $m.Fixed | Should -BeFalse
+    }
+    It 'marks fixed payloads as fixed' {
+        ($parsed.Entries | Where-Object Kind -EQ 'PayloadCorrupt').Fixed | Should -BeTrue
+    }
+    It 'finds a missing MUM and pulls the KB out of the package name' {
+        $m = $parsed.Entries | Where-Object Kind -EQ 'MumMissing'
+        $m.Kb | Should -Be 'KB5048667'
+        $m.Ubr | Should -Be 2605
+    }
+    It 'finds packages whose manifest is missing (0x800F0831)' {
+        $m = $parsed.Entries | Where-Object Kind -EQ 'PackageManifestMissing'
+        $m.Identity | Should -Match 'RollupFix'
+        $m.Build | Should -Be 26100
+        $m.Ubr | Should -Be 2605
+    }
+    It 'reads the repair summary' {
+        $parsed.Summary.OperationResult | Should -Be '0x800F081F'
+        $parsed.Summary.TotalDetected | Should -Be 3
+        $parsed.Summary.TotalRepaired | Should -Be 1
+    }
+    It 'counts only unfixed items as remaining' {
+        @($parsed.Unfixed).Count | Should -Be 3
+    }
+    It 'reads the exact layout from Microsoft''s article, where (Fixed) follows (w) on the same line' {
+        $lines = @(
+            'Checking System Update Readiness.'
+            '    (p)      CSI Payload Corrupt              (n)           amd64_microsoft-windows-a..modernappmanagement_31bf3856ad364e35_10.0.19045.3636_none_23b3b3ece690d77b\EnterpriseModernAppMgmtCSP.dll'
+            '       (p)    CBS MUM Missing                         (n)                 Microsoft-Windows-Client-Features-Package~31bf3856ad364e35~amd64~~10.0.19045.4291'
+            '       (p)    CSI Manifest Corrupt             (w)    (Fixed)       wow64_microsoft-windows-audio-mmecore-acm_31bf3856ad364e35_10.0.19045.1_none_a12b40f4b4c7b751'
+            '    (p)      CSI Manifest Corrupt          (n)                    wow64_microsoft-windows-audio-volumecontrol_31bf3856ad364e35_10.0.19045.3636_none_4514b27cf12f35d5'
+        )
+        $p = ConvertFrom-UFCbsLog -Lines $lines
+        @($p.Entries).Count | Should -Be 4
+        $fixed = $p.Entries | Where-Object Fixed
+        @($fixed).Count | Should -Be 1
+        $fixed.Identity | Should -Be 'wow64_microsoft-windows-audio-mmecore-acm_31bf3856ad364e35_10.0.19045.1_none_a12b40f4b4c7b751'
+        ($p.Entries | Where-Object Kind -EQ 'MumMissing').Fixed | Should -BeFalse
+        ($p.Entries | Where-Object Kind -EQ 'MumMissing').Ubr | Should -Be 4291
+    }
+    It 'reads Server 2025 lines with no flag column, and a later (w) (Fixed) line for the same item' {
+        $lines = @(
+            '2026-08-20 01:10:00, Info                  CBS    Checking System Update Readiness.'
+            '2026-08-20 01:20:27, Info                  CBS    (p)	CSI Payload Corrupt			amd64_microsoft-windows-t..enseserver-tlsbrand_31bf3856ad364e35_10.0.26100.32230_none_0f1e2d3c4b5a6978\tls_branding_config.xml'
+            '2026-08-20 01:20:27, Info                  CBS    (p)	CSI Payload Corrupt			amd64_microsoft-windows-t..enseserver-lrwizdll_31bf3856ad364e35_10.0.26100.32230_none_8796a5b4c3d2e1f0\lrwizdll.dll'
+            '2026-08-20 01:20:27, Info                  CBS    (p)	CSI Payload Corrupt	(w)	(Fixed)	amd64_microsoft-windows-t..enseserver-tlsbrand_31bf3856ad364e35_10.0.26100.32230_none_0f1e2d3c4b5a6978\tls_branding_config.xml'
+            '2026-08-20 01:20:27, Info                  CBS    (p)	CSI Payload Corrupt			amd64_microsoft-windows-t..enseserver-lrwizdll_31bf3856ad364e35_10.0.26100.32230_none_8796a5b4c3d2e1f0\lrwizdll.dll'
+            '2026-08-20 01:20:27, Info                  CBS    Repair failed: Missing replacement payload.'
+        )
+        $p = ConvertFrom-UFCbsLog -Lines $lines
+        @($p.Entries).Count | Should -Be 2
+        @($p.Unfixed).Count | Should -Be 1
+        $p.Unfixed[0].Identity | Should -Match 'lrwizdll\.dll$'
+        $p.Unfixed[0].RepairFailed | Should -Match 'Missing replacement payload'
+        $p.Unfixed[0].Build | Should -Be 26100
+        $p.Unfixed[0].Ubr | Should -Be 32230
+        $p.Unfixed[0].Time | Should -Be ([datetime] '2026-08-20 01:20:27')
+    }
+    It 'reads single-spaced lines without a flag column' {
+        $p = ConvertFrom-UFCbsLog -Lines @('(p) CSI Payload Corrupt amd64_microsoft-windows-x_31bf3856ad364e35_10.0.22631.4602_none_1\x.dll', '(p) CBS MUM Missing Microsoft-Windows-Foo-Package~31bf3856ad364e35~amd64~~10.0.22631.4602')
+        ($p.Entries | Where-Object Kind -EQ 'PayloadCorrupt').Identity | Should -Be 'amd64_microsoft-windows-x_31bf3856ad364e35_10.0.22631.4602_none_1\x.dll'
+        ($p.Entries | Where-Object Kind -EQ 'MumMissing').Identity | Should -Be 'Microsoft-Windows-Foo-Package~31bf3856ad364e35~amd64~~10.0.22631.4602'
+    }
+    It 'raises findings and plans ManifestRepair instead of plain DISM' {
+        $store = [pscustomobject]@{ DismHealth = 'Repairable'; DismExit = '0x00000000'; CbsMarkers = @(); Damage = $parsed }
+        $findings = Invoke-UFAnalysis -Facts (New-TestFacts @{ Store = $store })
+        $findings.Id | Should -Contain 'CBS-MANIFEST-CORRUPT'
+        $findings.Id | Should -Contain 'CBS-PACKAGE-MANIFEST-MISSING'
+        $plan = Get-UFRepairPlan -Findings $findings
+        $plan.Selected.Id | Should -Contain 'ManifestRepair'
+        $plan.Selected.Id | Should -Not -Contain 'DismRestore'
+    }
+}
+
+Describe 'Repair sources' {
+    It 'maps build and UBR to a KB from a release information page' {
+        $html = '<table><tr><td>LTSC</td><td>2026-12 B</td><td>2026-12-08</td><td>26100.34029</td><td><a href="https://support.microsoft.com/help/5134635">KB5134635</a></td></tr>' +
+        '<tr><td>LTSC</td><td>2026-12 B</td><td>2026-12-08</td><td>20348.6016</td><td><a href="https://support.microsoft.com/help/5133464">KB5133464</a></td></tr></table>'
+        $rows = ConvertFrom-UFReleaseInfo -Html $html
+        ($rows | Where-Object { $_.Build -eq 20348 -and $_.Ubr -eq 6016 }).Kb | Should -Be 'KB5133464'
+        ($rows | Where-Object { $_.Build -eq 26100 }).Kb | Should -Be 'KB5134635'
+    }
+    It 'parses catalog search results and picks the right product' {
+        $html = @'
+<a id='11111111-2222-3333-4444-555555555555_link' href="javascript:void(0);" onclick='goToDetails("11111111-2222-3333-4444-555555555555");'>
+ 2026-12 Cumulative Update for Windows 11, version 24H2 for arm64-based Systems (KB5135566)
+</a>
+<a id='aaaaaaaa-2222-3333-4444-555555555555_link' href="javascript:void(0);" onclick='goToDetails("aaaaaaaa-2222-3333-4444-555555555555");'>
+ 2026-12 Cumulative Update for Windows 11, version 24H2 for x64-based Systems (KB5135566)
+</a>
+<a id='bbbbbbbb-2222-3333-4444-555555555555_link' href="javascript:void(0);">2026-12 Dynamic Cumulative Update for Windows 11, version 24H2 for x64-based Systems (KB5135566)</a>
+'@
+        $rows = ConvertFrom-UFCatalogSearch -Html $html
+        @($rows).Count | Should -Be 3
+        (Select-UFCatalogUpdate -Rows $rows -Architecture 'AMD64').UpdateId | Should -Be 'aaaaaaaa-2222-3333-4444-555555555555'
+        (Select-UFCatalogUpdate -Rows $rows -Architecture 'ARM64').UpdateId | Should -Be '11111111-2222-3333-4444-555555555555'
+        Select-UFCatalogUpdate -Rows $rows -Architecture 'AMD64' -Server | Should -BeNullOrEmpty
+    }
+    It 'reads every file URL from the download dialog, including checkpoints' {
+        $html = "downloadInformation[0].files[0].url = 'https://catalog.s.download.windowsupdate.com/d/msdownload/update/software/secu/2026/12/windows11.0-kb5135566-x64_abc.msu';" +
+        "downloadInformation[0].files[1].url = 'https://catalog.s.download.windowsupdate.com/d/msdownload/update/software/updt/2024/09/windows11.0-kb5043080-x64_def.msu';"
+        $u = ConvertFrom-UFCatalogDialog -Html $html
+        @($u).Count | Should -Be 2
+        $u[1] | Should -Match 'kb5043080'
+    }
+    It 'finds the update that shipped a component version even when it is not an exact release' {
+        $rows = @(
+            [pscustomobject]@{ Build = 26100; Ubr = 1742; Kb = 'KB5043080' }
+            [pscustomobject]@{ Build = 26100; Ubr = 2605; Kb = 'KB5048667' }
+            [pscustomobject]@{ Build = 26100; Ubr = 2894; Kb = 'KB5050009' }
+            [pscustomobject]@{ Build = 20348; Ubr = 2900; Kb = 'KB5099999' }
+        )
+        (Select-UFReleaseRow -Rows $rows -Build 26100 -Ubr 2605).Kb | Should -Be 'KB5048667'
+        Select-UFReleaseRow -Rows $rows -Build 26100 -Ubr 2700 | Should -BeNullOrEmpty
+        (Select-UFReleaseRow -Rows $rows -Build 26100 -Ubr 2700 -Mode AtLeast).Kb | Should -Be 'KB5050009'
+        (Select-UFReleaseRow -Rows $rows -Build 26100 -Ubr 2700 -Mode AtMost).Kb | Should -Be 'KB5048667'
+        Select-UFReleaseRow -Rows $rows -Build 26100 -Ubr 3000 -Mode AtLeast | Should -BeNullOrEmpty
+    }
+    It 'prefers the catalog row for the installed version when one KB serves two' {
+        $rows = @(
+            [pscustomobject]@{ UpdateId = 'a'; Title = '2026-12 Cumulative Update for Windows 11, version 25H2 for x64-based Systems (KB5135566)' }
+            [pscustomobject]@{ UpdateId = 'b'; Title = '2026-12 Cumulative Update for Windows 11, version 24H2 for x64-based Systems (KB5135566)' }
+        )
+        (Select-UFCatalogUpdate -Rows $rows -Architecture 'AMD64' -DisplayVersion '24H2').UpdateId | Should -Be 'b'
+        (Select-UFCatalogUpdate -Rows $rows -Architecture 'AMD64' -DisplayVersion '25H2').UpdateId | Should -Be 'a'
+        (Select-UFCatalogUpdate -Rows $rows -Architecture 'AMD64').UpdateId | Should -Be 'a'
+    }
+    It 'picks the update itself, not its checkpoint, for DISM /Add-Package' {
+        $files = @('C:\w\KB5135566\windows11.0-kb5043080-x64_def.msu', 'C:\w\KB5135566\windows11.0-kb5135566-x64_abc.msu')
+        Select-UFLcuFile -Files $files -Kb 'KB5135566' | Should -Be 'C:\w\KB5135566\windows11.0-kb5135566-x64_abc.msu'
+        Select-UFLcuFile -Files @('C:\x\only.msu') -Kb 'KB1' | Should -Be 'C:\x\only.msu'
+        Select-UFLcuFile -Files @('C:\x\kb51355660-x64.msu') -Kb 'KB5135566' | Should -Be 'C:\x\kb51355660-x64.msu'
+    }
+}
+
+Describe 'Extra checks' {
+    It 'finds hosts entries that block update servers' {
+        $h = ConvertFrom-UFHosts -Lines @('# comment', '127.0.0.1 localhost', '0.0.0.0 download.windowsupdate.com', '0.0.0.0 fe2.update.microsoft.com # privacy tool', '# 0.0.0.0 ctldl.windowsupdate.com')
+        @($h).Count | Should -Be 2
+        $h[0].Line | Should -Be 3
+    }
+    It 'flags TLS 1.2 switched off' {
+        $tls = [pscustomobject]@{ 'TLS 1.2' = [pscustomobject]@{ Enabled = 0; DisabledByDefault = 1 }; 'TLS 1.3' = [pscustomobject]@{ Enabled = $null; DisabledByDefault = $null }; WinHttpDefaultSecureProtocols = 0x80 }
+        $f = Invoke-UFAnalysis -Facts (New-TestFacts @{ Tls = $tls }) | Where-Object Id -EQ 'TLS-OFF'
+        $f.Recommends | Should -Contain 'Tls'
+        @($f.Evidence).Count | Should -Be 2
+    }
+    It 'spots a broken service registration' {
+        $bad = [pscustomobject]@{ Name = 'wuauserv'; KeyExists = $true; ImagePath = '%systemroot%\system32\svchost.exe -k netsvcs -p'; ServiceDll = 'C:\evil\wuaueng2.dll'; ServiceDllExists = $true; ExpectedGroup = 'netsvcs'; ExpectedDll = 'wuaueng.dll'; ExpectedExe = $null }
+        $good = [pscustomobject]@{ Name = 'wuauserv'; KeyExists = $true; ImagePath = '%systemroot%\system32\svchost.exe -k netsvcs -p'; ServiceDll = '%systemroot%\system32\wuaueng.dll'; ServiceDllExists = $true; ExpectedGroup = 'netsvcs'; ExpectedDll = 'wuaueng.dll'; ExpectedExe = $null }
+        Test-UFServiceRegistryBroken -State $bad | Should -BeTrue
+        Test-UFServiceRegistryBroken -State $good | Should -BeFalse
+    }
+    It 'suggests hiding a driver update that keeps failing' {
+        $hist = [pscustomobject]@{ Available = $true; Items = @(
+                [pscustomobject]@{ Date = (Get-Date); Title = 'Intel - Display - 31.0.101'; Result = 'Failed'; HResult = '0x80070103' }
+                [pscustomobject]@{ Date = (Get-Date).AddDays(-1); Title = 'Intel - Display - 31.0.101'; Result = 'Failed'; HResult = '0x80070103' }
+            )
+        }
+        @(Get-UFHideCandidates -History $hist).Count | Should -Be 1
+        (Get-UFRepairPlan -Findings (Invoke-UFAnalysis -Facts (New-TestFacts @{ History = $hist }))).Selected.Id | Should -Contain 'HideUpdate'
+    }
+    It 'decodes setup extended codes' {
+        $p = ConvertFrom-UFSetupLog -Lines @('2026-12-01 Error SP Operation failed: 0xC1900101 - 0x4000D')
+        $p.Codes.Keys | Should -Contain '0xC1900101 - 0x4000D'
+        Get-UFSetupPhase -Extended '0x4000D' | Should -Match 'Second boot'
+    }
+    It 'flags blocked internet updates without WSUS' {
+        $policy = [pscustomobject]@{ UsesWsus = $false; WUServer = $null; UseWUServer = $null; NoAutoUpdate = $null; DisableWUAccess = $null; SetDisableUXWUAccess = $null; DoNotConnectToWU = 1; RepairContentServerSource = $null; PauseUpdatesExpiry = $null }
+        (Invoke-UFAnalysis -Facts (New-TestFacts @{ Policy = $policy }) | Where-Object Id -EQ 'POLICY-DNC-NO-WSUS').Recommends | Should -Contain 'PolicyReset'
+    }
+}
+
+Describe 'Full error coverage' {
+    It 'names every Windows Update agent code in the table' {
+        (Get-UFErrorInfo -Code '0x8024800C').Name | Should -Be 'WU_E_DS_LOCKTIMEOUTEXPIRED'
+        (Get-UFErrorInfo -Code '0x8024800C').Repairs | Should -Contain 'ResetComponents'
+    }
+    It 'sends servicing codes to ManifestRepair' {
+        (Get-UFErrorInfo -Code '0x800F0983').Repairs | Should -Contain 'ManifestRepair'
+        (Get-UFErrorInfo -Code '0x800F0831').Repairs | Should -Contain 'ManifestRepair'
+        (Get-UFErrorInfo -Code '0x800736CC').Repairs | Should -Contain 'ManifestRepair'
+    }
+    It 'gives driver codes the hide repair' {
+        (Get-UFErrorInfo -Code '0x8024C008').Repairs | Should -Contain 'HideUpdate'
+    }
+    It 'gives any setup code SetupDiag' {
+        (Get-UFErrorInfo -Code '0xC1900204').Repairs | Should -Contain 'SetupDiag'
+    }
+    It 'decodes BITS HTTP and Delivery Optimization facilities' {
+        (Get-UFErrorInfo -Code '0x80190194').Facility | Should -Be 'BITS (HTTP)'
+        (Get-UFErrorInfo -Code '0x80D02002').Name | Should -Be 'DO_E_DOWNLOAD_NO_PROGRESS'
+    }
+    It 'parses every line of the name table' {
+        $lines = @($script:UFErrorNameText -split "`r?`n" | Where-Object { $_.Trim() })
+        $script:UFErrorNames.Count | Should -Be $lines.Count
+    }
+    It 'only recommends repairs that exist, in every range rule' {
+        $ids = (Get-UFRepairCatalog).Id
+        foreach ($r in $script:UFErrorRanges) { foreach ($x in $r.Repairs) { $ids | Should -Contain $x -Because $r.Prefix } }
     }
 }

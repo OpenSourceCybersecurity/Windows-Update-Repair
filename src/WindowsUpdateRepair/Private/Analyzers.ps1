@@ -164,6 +164,11 @@ function Test-UFPolicyFacts {
                 -Advice @('Run with -Source pointing at install.wim from matching media, or enable the Group Policy "Specify settings for optional component installation and component repair" with "Download repair content directly from Windows Update".')
         }
     }
+    if ($Policy.DoNotConnectToWU -eq 1 -and -not $Policy.UsesWsus) {
+        New-UFFinding -Id 'POLICY-DNC-NO-WSUS' -Severity Critical -Category 'Policy' -Title 'Windows Update internet locations are blocked, but no WSUS server is set' `
+            -Detail 'DoNotConnectToWindowsUpdateInternetLocations=1 without WSUS leaves the machine with no update source at all.' -Recommends @('PolicyReset') `
+            -Advice @('Fix the Group Policy setting "Do not connect to any Windows Update Internet locations", or point the machine at WSUS.')
+    }
     if ($Policy.NoAutoUpdate -eq 1) {
         New-UFFinding -Id 'POLICY-AU-OFF' -Severity Warning -Category 'Policy' -Title 'Automatic Updates is turned off by policy' `
             -Detail 'NoAutoUpdate=1. Updates only install when someone starts them.'
@@ -235,22 +240,23 @@ function Test-UFStoreFacts {
         'Healthy' { New-UFFinding -Id 'STORE-OK' -Severity OK -Category 'ComponentStore' -Title 'Component store has no corruption flagged' }
         'Repairable' {
             New-UFFinding -Id 'STORE-CORRUPT' -Severity Critical -Category 'ComponentStore' -Title 'The component store is corrupt (repairable)' `
-                -Detail 'DISM reports corruption in WinSxS. Updates fail until it is repaired.' -Recommends @('DismRestore', 'Sfc') -Reference $script:UFRefDism
+                -Detail 'DISM reports corruption in WinSxS. Updates fail until it is repaired.' -Recommends @('ManifestRepair', 'Sfc') -Reference $script:UFRefDism
         }
         'NotRepairable' {
             New-UFFinding -Id 'STORE-UNREPAIRABLE' -Severity Critical -Category 'ComponentStore' -Title 'The component store is corrupt and DISM says it cannot be repaired online' `
-                -Detail 'Try a repair with a matching local source. If that fails, an in-place upgrade is the reliable fix.' -Recommends @('DismRestore') `
+                -Detail 'Try a repair with a matching local source. If that fails, an in-place upgrade is the reliable fix.' -Recommends @('ManifestRepair') `
                 -Advice @('Mount a Windows ISO of the same build and edition and run with -Source <drive>:\sources\install.wim:<index>.', 'Last resort: in-place upgrade with setup.exe from matching media, keeping files and apps.')
         }
         'Error' {
             New-UFFinding -Id 'STORE-DISM-ERROR' -Severity Warning -Category 'ComponentStore' -Title ("DISM health check failed to run ({0})" -f $Store.DismExit) `
-                -Detail 'DISM itself failed, which usually points at servicing stack trouble.' -Recommends @('DismRestore') `
+                -Detail 'DISM itself failed, which usually points at servicing stack trouble.' -Recommends @('ManifestRepair') `
                 -Advice @(if ($Reboot -and $Reboot.Pending) { 'A restart is pending; DISM often fails until it is done.' })
         }
     }
-    if ($Store.CbsMarkers -and $Store.CbsMarkers.Count -gt 0 -and $Store.DismHealth -ne 'Repairable' -and $Store.DismHealth -ne 'NotRepairable') {
+    $hasDamage = $Store.PSObject.Properties['Damage'] -and $Store.Damage -and @($Store.Damage.Unfixed).Count -gt 0
+    if (-not $hasDamage -and $Store.CbsMarkers -and $Store.CbsMarkers.Count -gt 0 -and $Store.DismHealth -ne 'Repairable' -and $Store.DismHealth -ne 'NotRepairable') {
         New-UFFinding -Id 'STORE-CBS-MARKERS' -Severity Warning -Category 'ComponentStore' -Title 'CBS.log mentions corruption' `
-            -Detail 'Recent servicing log entries report corrupt or missing payloads.' -Evidence ($Store.CbsMarkers | Select-Object -First 5) -Recommends @('DismRestore', 'Sfc')
+            -Detail 'Recent servicing log entries report corrupt or missing payloads.' -Evidence ($Store.CbsMarkers | Select-Object -First 5) -Recommends @('ManifestRepair', 'Sfc')
     }
 }
 
@@ -293,6 +299,20 @@ function Invoke-UFAnalysis {
     $all += @(Test-UFTimeFacts -Time $Facts.Time)
     if ($Facts.PSObject.Properties['Network']) { $all += @(Test-UFNetworkFacts -Network $Facts.Network) }
     $all += @(Test-UFSecurityFacts -Products $Facts.Security)
+    $p = $Facts.PSObject.Properties
+    if ($p['Platform']) { $all += @(Test-UFPlatformFacts -Platform $Facts.Platform) }
+    $all += @(Test-UFDamageFacts -Store $Facts.Store)
+    if ($p['Packages']) { $all += @(Test-UFPackageFacts -Packages $Facts.Packages -Reboot $Facts.Reboot) }
+    if ($p['Hosts']) { $all += @(Test-UFHostsFacts -Hosts $Facts.Hosts) }
+    if ($p['Tls']) { $all += @(Test-UFTlsFacts -Tls $Facts.Tls) }
+    if ($p['Tasks']) { $all += @(Test-UFTaskFacts -Tasks $Facts.Tasks) }
+    if ($p['ServiceReg']) { $all += @(Test-UFServiceRegFacts -ServiceReg $Facts.ServiceReg) }
+    if ($p['BootPart']) { $all += @(Test-UFBootPartFacts -BootPart $Facts.BootPart) }
+    if ($p['Setup']) { $all += @(Test-UFSetupFacts -Setup $Facts.Setup) }
+    foreach ($c in @(Get-UFHideCandidates -History $Facts.History)) {
+        $all += New-UFFinding -Id ('LOOP-' + ($c.Title -replace '\W', '').Substring(0, [math]::Min(40, ($c.Title -replace '\W', '').Length))) -Severity Warning -Category 'Errors' `
+            -Title ("Keeps failing: {0}" -f $c.Title) -Detail ("{0} ({1} failures). A repair will not stop this; hiding the update does." -f $c.Reason, $c.Failures) -Recommends @('HideUpdate')
+    }
     foreach ($e in @($Facts.ProbeErrors)) {
         if ($e) { $all += New-UFFinding -Id ('PROBE-' + ($e -split ':')[0]) -Severity Info -Category 'Tool' -Title ("Check could not run: {0}" -f $e) }
     }
@@ -308,4 +328,145 @@ function Get-UFVerdict {
     if ($crit -gt 0) { return 'Broken' }
     if ($warn -gt 0) { return 'Degraded' }
     return 'Healthy'
+}
+
+# ---------------------------------------------------------------- analyzers for the extra probes
+
+function Test-UFDamageFacts {
+    [CmdletBinding()]
+    param([AllowNull()] $Store)
+    if (-not $Store -or -not $Store.PSObject.Properties['Damage'] -or -not $Store.Damage) { return }
+    $unfixed = @($Store.Damage.Unfixed)
+    if (-not $unfixed) { return }
+    $missingPkgs = @($unfixed | Where-Object { $_.Kind -eq 'PackageManifestMissing' })
+    $manifests = @($unfixed | Where-Object { $_.Kind -match 'Manifest|Mum|Catalog' -and $_.Kind -ne 'PackageManifestMissing' })
+    $payloads = @($unfixed | Where-Object { $_.Kind -match 'Payload' })
+    if ($missingPkgs) {
+        New-UFFinding -Id 'CBS-PACKAGE-MANIFEST-MISSING' -Severity Critical -Category 'ComponentStore' `
+            -Title ("Missing package manifest in the component store ({0} package(s))" -f $missingPkgs.Count) `
+            -Detail 'An update needs the manifest of an earlier update package, and that manifest is gone (0x800F0831). The update that shipped it has to be reinstalled or used as a repair source.' `
+            -Evidence (Format-UFDamage -Items $missingPkgs) -Recommends @('ManifestRepair') `
+            -Reference 'https://learn.microsoft.com/troubleshoot/windows-server/installing-updates-features-roles/error-0x800f0831-installing-update'
+    }
+    if ($manifests) {
+        New-UFFinding -Id 'CBS-MANIFEST-CORRUPT' -Severity Critical -Category 'ComponentStore' `
+            -Title ("Broken manifests or package metadata ({0})" -f $manifests.Count) `
+            -Detail 'Component manifests, MUM or catalog files are corrupt or missing. Servicing cannot install updates on top of them.' `
+            -Evidence (Format-UFDamage -Items $manifests) -Recommends @('ManifestRepair', 'Sfc') `
+            -Reference 'https://learn.microsoft.com/troubleshoot/windows-server/installing-updates-features-roles/fix-windows-update-errors'
+    }
+    if ($payloads) {
+        New-UFFinding -Id 'CBS-PAYLOAD-CORRUPT' -Severity Critical -Category 'ComponentStore' `
+            -Title ("Corrupt or missing component files ({0})" -f $payloads.Count) `
+            -Detail 'Files in the component store do not match their manifests.' `
+            -Evidence (Format-UFDamage -Items $payloads) -Recommends @('ManifestRepair', 'Sfc') `
+            -Reference 'https://learn.microsoft.com/troubleshoot/windows-server/installing-updates-features-roles/fix-windows-update-errors'
+    }
+}
+
+function Test-UFPackageFacts {
+    [CmdletBinding()]
+    param([AllowNull()] [object[]] $Packages, [AllowNull()] $Reboot)
+    $stuck = @($Packages | Where-Object { $_ })
+    if (-not $stuck) { return }
+    if ($Reboot -and $Reboot.Pending) { return } # Expected until the restart.
+    New-UFFinding -Id 'CBS-PACKAGES-STUCK' -Severity Warning -Category 'ComponentStore' `
+        -Title ("{0} servicing package(s) stuck pending or partly installed" -f $stuck.Count) `
+        -Detail 'Packages are waiting on an operation that never finished, and no restart is pending to finish it.' `
+        -Evidence @($stuck | Select-Object -First 6 | ForEach-Object { "$($_.State): $($_.PackageName)" }) -Recommends @('ManifestRepair') `
+        -Advice @('Restart once. If they stay stuck, run the manifest repair; if that fails, a repair install (InPlaceRepair) clears them.')
+}
+
+function Test-UFHostsFacts {
+    [CmdletBinding()]
+    param([AllowNull()] $Hosts)
+    if (-not $Hosts -or -not $Hosts.Entries) { return }
+    New-UFFinding -Id 'HOSTS-BLOCK' -Severity Critical -Category 'Network' -Title 'The hosts file redirects Windows Update servers' `
+        -Detail 'Privacy or "debloat" tools often add these lines. Windows Update cannot reach Microsoft while they are active.' `
+        -Evidence @($Hosts.Entries | Select-Object -First 6 | ForEach-Object { "line $($_.Line): $($_.Text)" }) -Recommends @('HostsFile')
+}
+
+function Test-UFTlsFacts {
+    [CmdletBinding()]
+    param([AllowNull()] $Tls)
+    if (-not $Tls) { return }
+    $ev = @()
+    $t12 = $Tls.'TLS 1.2'
+    if ($t12 -and ($t12.Enabled -eq 0 -or $t12.DisabledByDefault -eq 1)) { $ev += ('SCHANNEL TLS 1.2 Client: Enabled={0} DisabledByDefault={1}' -f $t12.Enabled, $t12.DisabledByDefault) }
+    $dsp = $Tls.WinHttpDefaultSecureProtocols
+    if ($null -ne $dsp -and -not ($dsp -band 0x800) -and -not ($dsp -band 0x2000)) { $ev += ('WinHTTP DefaultSecureProtocols=0x{0:X} (no TLS 1.2 or 1.3)' -f [int] $dsp) }
+    if ($ev) {
+        New-UFFinding -Id 'TLS-OFF' -Severity Critical -Category 'Network' -Title 'TLS 1.2 is switched off for outgoing connections' `
+            -Detail 'Windows Update needs TLS 1.2 or 1.3. A hardening script turned it off, which causes 0x80072EFE, 0x80072F8F and 0x80244022.' `
+            -Evidence $ev -Recommends @('Tls')
+    }
+}
+
+function Test-UFTaskFacts {
+    [CmdletBinding()]
+    param([AllowNull()] [object[]] $Tasks)
+    $off = @($Tasks | Where-Object { $_ -and $_.State -eq 'Disabled' -and ($script:UFKeyUpdateTasks -contains ($_.Path + $_.Name)) })
+    if (-not $off) { return }
+    New-UFFinding -Id 'TASKS-DISABLED' -Severity Warning -Category 'Services' -Title 'Update scan tasks are disabled' `
+        -Detail 'Windows will not look for updates on its own while these tasks are off.' `
+        -Evidence @($off | ForEach-Object { $_.Path + $_.Name }) -Recommends @('UpdateTasks')
+}
+
+function Test-UFServiceRegFacts {
+    [CmdletBinding()]
+    param([AllowNull()] [object[]] $ServiceReg)
+    $bad = @($ServiceReg | Where-Object { $_ -and (Test-UFServiceRegistryBroken -State $_) })
+    if (-not $bad) { return }
+    New-UFFinding -Id 'SVC-REGISTRATION' -Severity Critical -Category 'Services' -Title 'Update services point at the wrong program' `
+        -Detail 'The service registration (ImagePath or ServiceDll) was changed or damaged, so the service cannot start correctly.' `
+        -Evidence @($bad | ForEach-Object { "$($_.Name): ImagePath=$($_.ImagePath) ServiceDll=$($_.ServiceDll)" }) -Recommends @('ServiceRegistry')
+}
+
+function Test-UFBootPartFacts {
+    [CmdletBinding()]
+    param([AllowNull()] $BootPart)
+    if (-not $BootPart -or $null -eq $BootPart.FreeBytes) { return }
+    if ($BootPart.FreeBytes -lt 15MB) {
+        New-UFFinding -Id 'ESP-FULL' -Severity Warning -Category 'Disk' -Title ("The {0} partition is almost full ({1} free)" -f $BootPart.Kind, (Format-UFBytes $BootPart.FreeBytes)) `
+            -Detail 'Updates that change boot files fail with 0x800F0922 when this partition has less than about 15 MB free.' `
+            -Advice @('Remove unused font or language files from the EFI partition (mountvol S: /S, then look in S:\EFI\Microsoft\Boot\Fonts), or extend the partition.')
+    }
+}
+
+function Test-UFSetupFacts {
+    [CmdletBinding()]
+    param([AllowNull()] $Setup)
+    if (-not $Setup -or -not $Setup.Codes -or $Setup.Codes.Count -eq 0) { return }
+    foreach ($k in $Setup.Codes.Keys) {
+        $base = ($k -split ' - ')[0]
+        $info = Get-UFErrorInfo -Code $base
+        $ext = ''
+        if ($k -match ' - (0x[0-9A-F]+)$') { $ext = ' ' + (Get-UFSetupPhase -Extended $Matches[1]) }
+        New-UFFinding -Id ("SETUP-{0}" -f ($k -replace '[^0-9A-Fa-fx]', '')) -Severity Warning -Category 'Setup' `
+            -Title ("Feature update failed: {0} {1}" -f $k, $info.Name) -Detail ($info.Cause + $ext) `
+            -Evidence @($Setup.Samples | Select-Object -First 3) -Recommends @('SetupDiag') -Advice @($info.Advice) -Reference $info.Reference
+    }
+}
+
+function Get-UFSetupPhase {
+    <#
+    .SYNOPSIS
+    Decodes the phase in a setup extended code such as 0x4000D (the first digit is the phase).
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Extended)
+    $n = [Convert]::ToInt32(($Extended -replace '^0x', ''), 16)
+    $phase = ($n -shr 16) -band 0xF
+    $name = switch ($phase) { 1 { 'Down-level (still in the old Windows)' } 2 { 'Safe OS (WinPE)' } 3 { 'First boot' } 4 { 'Second boot' } 5 { 'Uninstall (rolling back)' } default { 'Unknown phase' } }
+    "Failed during: $name."
+}
+
+function Test-UFPlatformFacts {
+    [CmdletBinding()]
+    param([AllowNull()] $Platform)
+    if (-not $Platform) { return }
+    $s = Test-UFSupportedPlatform -Platform $Platform
+    if (-not $s.Supported) {
+        New-UFFinding -Id 'PLATFORM-UNSUPPORTED' -Severity Critical -Category 'Tool' -Title $s.Reason
+    }
 }

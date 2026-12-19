@@ -15,7 +15,7 @@ $script:UFErrorCodes = @{
     '0x80070002' = @{ Name = 'ERROR_FILE_NOT_FOUND'; Category = 'Cache'
         Meaning = 'A file Windows Update expected is missing.'
         Cause = 'Interrupted or partial download in SoftwareDistribution, or a cleanup tool removed cached files.'
-        Repairs = @('ResetComponents', 'DismRestore') }
+        Repairs = @('ResetComponents', 'ManifestRepair') }
     '0x80070003' = @{ Name = 'ERROR_PATH_NOT_FOUND'; Category = 'Cache'
         Meaning = 'A folder Windows Update expected is missing.'
         Cause = 'Damaged SoftwareDistribution folder or a removed cache path.'
@@ -28,7 +28,7 @@ $script:UFErrorCodes = @{
     '0x8007000D' = @{ Name = 'ERROR_INVALID_DATA'; Category = 'Cache'
         Meaning = 'Data in an update or its metadata is invalid.'
         Cause = 'Corrupt download or datastore.'
-        Repairs = @('ResetComponents', 'DismRestore') }
+        Repairs = @('ResetComponents', 'ManifestRepair') }
     '0x8007000E' = @{ Name = 'E_OUTOFMEMORY'; Category = 'Resources'
         Meaning = 'Not enough memory or resources to finish.'
         Cause = 'Low memory, a huge update datastore, or a long uptime with leaked resources.'
@@ -60,7 +60,7 @@ $script:UFErrorCodes = @{
     '0x80070490' = @{ Name = 'ERROR_NOT_FOUND'; Category = 'ComponentStore'
         Meaning = 'An element was not found, usually a missing manifest in the component store.'
         Cause = 'Component store (WinSxS) corruption.'
-        Repairs = @('DismRestore', 'Sfc') }
+        Repairs = @('ManifestRepair', 'Sfc') }
     '0x800705B4' = @{ Name = 'ERROR_TIMEOUT'; Category = 'Network'
         Meaning = 'The operation timed out.'
         Cause = 'Slow or filtered connection to the update source, or a stuck service.'
@@ -97,42 +97,42 @@ $script:UFErrorCodes = @{
     '0x80073712' = @{ Name = 'ERROR_SXS_COMPONENT_STORE_CORRUPT'; Category = 'ComponentStore'
         Meaning = 'The component store is corrupt.'
         Cause = 'Damaged or missing files in WinSxS.'
-        Repairs = @('DismRestore', 'Sfc')
+        Repairs = @('ManifestRepair', 'Sfc')
         Reference = $script:UFRefDism }
     '0x800736B3' = @{ Name = 'ERROR_SXS_ASSEMBLY_NOT_FOUND'; Category = 'ComponentStore'
         Meaning = 'A referenced assembly is not installed.'
         Cause = 'Component store corruption.'
-        Repairs = @('DismRestore', 'Sfc') }
+        Repairs = @('ManifestRepair', 'Sfc') }
     '0x8007371B' = @{ Name = 'ERROR_SXS_TRANSACTION_CLOSURE_INCOMPLETE'; Category = 'ComponentStore'
         Meaning = 'One or more required members of the transaction are missing.'
         Cause = 'Component store corruption, often after a failed earlier update.'
-        Repairs = @('DismRestore', 'Sfc') }
+        Repairs = @('ManifestRepair', 'Sfc') }
 
     # ---- CBS / servicing ----
     '0x800F081F' = @{ Name = 'CBS_E_SOURCE_MISSING'; Category = 'ComponentStore'
         Meaning = 'The source files for the repair or feature could not be found.'
         Cause = 'DISM could not download repair files (WSUS or blocked internet) and no local source was given.'
-        Repairs = @('DismRestore')
+        Repairs = @('ManifestRepair')
         Advice = @('Mount a Windows ISO of the same build and language, then run again with -Source "D:\sources\install.wim:1" (or install.esd).')
         Reference = $script:UFRefDism }
     '0x800F0831' = @{ Name = 'CBS_E_STORE_CORRUPTION'; Category = 'ComponentStore'
         Meaning = 'The manifest of a previous update is missing.'
         Cause = 'A previous cumulative update was not fully installed or its files were removed.'
-        Repairs = @('DismRestore', 'ResetComponents')
+        Repairs = @('ManifestRepair', 'ResetComponents')
         Advice = @('If repair does not help, install the latest cumulative update manually from the Microsoft Update Catalog.') }
     '0x800F0900' = @{ Name = 'CBS_E_XML_PARSER_FAILURE'; Category = 'ComponentStore'
         Meaning = 'An unexpected internal XML parser error.'
         Cause = 'A corrupt manifest in the component store.'
-        Repairs = @('DismRestore') }
+        Repairs = @('ManifestRepair') }
     '0x800F0922' = @{ Name = 'CBS_E_INSTALLERS_FAILED'; Category = 'Installer'
         Meaning = 'Processing advanced installers and generic commands failed.'
         Cause = 'The System Reserved or EFI partition is full, the machine could not reach the update service (VPN, proxy), or .NET Framework 3.5 install failed.'
-        Repairs = @('ResetComponents', 'DismRestore')
+        Repairs = @('ResetComponents', 'ManifestRepair')
         Advice = @('Check free space on the System Reserved or EFI partition (it needs at least 15 MB free).', 'Disconnect from VPN and retry.') }
     '0x800F0986' = @{ Name = 'PSFX_E_APPLY_FORWARD_DELTA_FAILED'; Category = 'ComponentStore'
         Meaning = 'Applying a forward delta failed.'
         Cause = 'The base files the delta update builds on are damaged.'
-        Repairs = @('DismRestore', 'ResetComponents') }
+        Repairs = @('ManifestRepair', 'ResetComponents') }
     '0x800F0988' = @{ Name = 'PSFX_E_INVALID_DELTA_COMBINATION'; Category = 'ComponentStore'
         Meaning = 'An invalid delta combination.'
         Cause = 'Superseded components in WinSxS are confusing servicing.'
@@ -156,7 +156,7 @@ $script:UFErrorCodes = @{
     '0x80240022' = @{ Name = 'WU_E_ALL_UPDATES_FAILED'; Category = 'Cache'
         Meaning = 'The operation failed for all the updates.'
         Cause = 'Damaged update cache or component store.'
-        Repairs = @('ResetComponents', 'DismRestore') }
+        Repairs = @('ResetComponents', 'ManifestRepair') }
     '0x8024002E' = @{ Name = 'WU_E_WU_DISABLED'; Category = 'Policy'
         Meaning = 'Access to an unmanaged server is not allowed.'
         Cause = 'Group Policy points the machine at WSUS and blocks Microsoft Update.'
@@ -178,11 +178,11 @@ $script:UFErrorCodes = @{
     '0x8024200B' = @{ Name = 'WU_E_UH_INSTALLERFAILURE'; Category = 'Installer'
         Meaning = 'The update handler failed to install the update.'
         Cause = 'Servicing or component store problem.'
-        Repairs = @('DismRestore', 'ResetComponents') }
+        Repairs = @('ManifestRepair', 'ResetComponents') }
     '0x80242016' = @{ Name = 'WU_E_UH_POSTREBOOTUNEXPECTEDSTATE'; Category = 'Reboot'
         Meaning = 'The state of the update after its post-reboot operation was unexpected.'
         Cause = 'The restart that finishes the update was interrupted or rolled back.'
-        Repairs = @('ResetComponents', 'DismRestore') }
+        Repairs = @('ResetComponents', 'ManifestRepair') }
     '0x80244007' = @{ Name = 'WU_E_PT_SOAPCLIENT_SOAPFAULT'; Category = 'Network'
         Meaning = 'The update server returned a SOAP fault.'
         Cause = 'Clock skew, an expired cookie, or a WSUS server problem.'
@@ -277,6 +277,142 @@ $script:UFErrorCodes = @{
         Repairs = @()
         Advice = @('Let the machine reach ctldl.windowsupdate.com, or deploy the root certificates by policy.') }
 
+    # ---- More codes reported in the field ----
+    '0x800736CC' = @{ Name = 'ERROR_SXS_FILE_HASH_MISMATCH'; Category = 'ComponentStore'
+        Meaning = 'A component file does not match the verification information in its manifest.'
+        Cause = 'A file in WinSxS was changed or damaged (disk errors, tweaking tools, failed update).'
+        Repairs = @('ManifestRepair', 'Sfc') }
+    '0x80073701' = @{ Name = 'ERROR_SXS_ASSEMBLY_MISSING'; Category = 'ComponentStore'
+        Meaning = 'A referenced assembly could not be found.'
+        Cause = 'A component the update builds on is missing, often after a language pack or feature was removed by hand.'
+        Repairs = @('ManifestRepair', 'Sfc')
+        Advice = @('If a language pack was removed, reinstall it and retry, or repair with -Source from matching media.') }
+    '0x80073715' = @{ Name = 'ERROR_SXS_MANIFEST_IDENTITY_SAME_BUT_CONTENTS_DIFFERENT'; Category = 'ComponentStore'
+        Meaning = 'Two manifests have the same identity but different contents.'
+        Cause = 'A corrupt or tampered manifest in the component store.'
+        Repairs = @('ManifestRepair') }
+    '0x800736B5' = @{ Name = 'ERROR_SXS_MANIFEST_PARSE_ERROR'; Category = 'ComponentStore'
+        Meaning = 'A manifest file contains syntax errors.'
+        Cause = 'A corrupt manifest in WinSxS\Manifests.'
+        Repairs = @('ManifestRepair', 'Sfc') }
+    '0x8007370D' = @{ Name = 'ERROR_SXS_IDENTITY_PARSE_ERROR'; Category = 'ComponentStore'
+        Meaning = 'An identity string is malformed.'
+        Cause = 'A corrupt manifest or package metadata.'
+        Repairs = @('ManifestRepair') }
+    '0x800705B9' = @{ Name = 'ERROR_XML_PARSE_ERROR'; Category = 'ComponentStore'
+        Meaning = 'Windows could not read XML data.'
+        Cause = 'A corrupt manifest, MUM or update metadata file.'
+        Repairs = @('ManifestRepair', 'ResetComponents') }
+    '0x800F0805' = @{ Name = 'CBS_E_INVALID_PACKAGE'; Category = 'Installer'
+        Meaning = 'The package is not a valid servicing package.'
+        Cause = 'The wrong package for this Windows version or architecture, or a damaged download.'
+        Repairs = @('ResetComponents')
+        Advice = @('Check the package matches this Windows version and architecture. For 24H2 and later, install with DISM, not by double-clicking the .msu.') }
+    '0x800F080D' = @{ Name = 'CBS_E_MANIFEST_INVALID_ITEM'; Category = 'ComponentStore'
+        Meaning = 'A package manifest contains an invalid item.'
+        Cause = 'A corrupt manifest in the update or in the component store.'
+        Repairs = @('ManifestRepair', 'ResetComponents') }
+    '0x800F0823' = @{ Name = 'CBS_E_NEW_SERVICING_STACK_REQUIRED'; Category = 'Installer'
+        Meaning = 'A newer servicing stack is required.'
+        Cause = 'The servicing stack is older than the update needs, or a checkpoint update is missing.'
+        Repairs = @('ResetComponents')
+        Advice = @('Install the latest cumulative update through Windows Update (it carries the servicing stack). For 24H2 and later, install the checkpoint update first.') }
+    '0x800F0906' = @{ Name = 'CBS_E_DOWNLOAD_FAILURE'; Category = 'ComponentStore'
+        Meaning = 'Repair or feature files could not be downloaded.'
+        Cause = 'No internet access for DISM, or WSUS without "download repair content from Windows Update".'
+        Repairs = @('ManifestRepair')
+        Advice = @('Allow repair content from Windows Update by policy, or give -Source with matching media.') }
+    '0x800F0950' = @{ Name = 'CBS_E_INVALID_WINDOWS_UPDATE_COUNT'; Category = 'ComponentStore'
+        Meaning = 'Servicing could not get the files it needs (often .NET 3.5 or a Feature on Demand).'
+        Cause = 'The source for the feature or repair is not available.'
+        Repairs = @('ManifestRepair')
+        Advice = @('For .NET 3.5: DISM /Online /Enable-Feature /FeatureName:NetFx3 /All /Source:<media>\sources\sxs /LimitAccess') }
+    '0x800F0954' = @{ Name = 'CBS_E_INVALID_WINDOWS_UPDATE_COUNT_WSUS'; Category = 'Policy'
+        Meaning = 'Servicing could not get the files it needs from WSUS.'
+        Cause = 'WSUS does not host repair content or Features on Demand.'
+        Repairs = @('ManifestRepair')
+        Advice = @('Enable the policy "Specify settings for optional component installation and component repair" with "Download repair content directly from Windows Update", or give -Source.') }
+    '0x800F0982' = @{ Name = 'PSFX_E_MATCHING_COMPONENT_NOT_FOUND'; Category = 'ComponentStore'
+        Meaning = 'The component the update builds on could not be identified.'
+        Cause = 'The base version of a component is missing, often after a language pack change.'
+        Repairs = @('ManifestRepair', 'ResetComponents') }
+    '0x800F0984' = @{ Name = 'PSFX_E_MATCHING_BINARY_MISSING'; Category = 'ComponentStore'
+        Meaning = 'A component directory exists but its file is missing.'
+        Cause = 'A file was removed from WinSxS (cleanup tools) or lost to disk errors.'
+        Repairs = @('ManifestRepair', 'Sfc') }
+    '0x80242017' = @{ Name = 'WU_E_UH_NEW_SERVICING_STACK_REQUIRED'; Category = 'Installer'
+        Meaning = 'The servicing stack must be updated first.'
+        Cause = 'A prerequisite servicing stack or checkpoint update is missing.'
+        Repairs = @('ResetComponents')
+        Advice = @('Install the latest cumulative update (and for 24H2 and later its checkpoint) first.') }
+    '0x8024401B' = @{ Name = 'WU_E_PT_HTTP_STATUS_PROXY_AUTH_REQ'; Category = 'Network'
+        Meaning = 'HTTP 407: the proxy requires authentication.'
+        Cause = 'The Windows Update service runs as SYSTEM and cannot authenticate to the proxy.'
+        Repairs = @('WinHttpProxy')
+        Advice = @('Allow unauthenticated access to Windows Update URLs on the proxy, or use WSUS.') }
+    '0x80244017' = @{ Name = 'WU_E_PT_HTTP_STATUS_DENIED'; Category = 'Network'
+        Meaning = 'HTTP 401: authentication required.'
+        Cause = 'A proxy or WSUS server requires credentials the SYSTEM account does not have.'
+        Repairs = @('WinHttpProxy') }
+    '0x80072F19' = @{ Name = 'ERROR_INTERNET_SEC_CERT_REV_FAILED'; Category = 'Crypto'
+        Meaning = 'Certificate revocation could not be checked.'
+        Cause = 'CRL or OCSP endpoints are blocked by the firewall or proxy.'
+        Repairs = @('RootCerts')
+        Advice = @('Allow crl.microsoft.com, ocsp.digicert.com and www.microsoft.com/pkiops on port 80.') }
+    '0x80072F0D' = @{ Name = 'ERROR_INTERNET_INVALID_CA'; Category = 'Crypto'
+        Meaning = 'The certificate authority is not trusted.'
+        Cause = 'Root certificates are out of date, or a proxy is intercepting TLS.'
+        Repairs = @('RootCerts')
+        Advice = @('Exclude Windows Update URLs from TLS inspection.') }
+    '0x80D02002' = @{ Name = 'DO_E_DOWNLOAD_NO_PROGRESS'; Category = 'Network'
+        Meaning = 'Delivery Optimization made no download progress.'
+        Cause = 'A proxy, firewall or very slow link stalls Delivery Optimization downloads.'
+        Repairs = @('ResetComponents', 'WinHttpProxy')
+        Advice = @('Set Delivery Optimization to HTTP only (DODownloadMode=0) by policy if peer traffic is blocked.') }
+    '0x80D05001' = @{ Name = 'DO_E_HTTP_BLOCKSIZE_MISMATCH'; Category = 'Network'
+        Meaning = 'Delivery Optimization got an unexpected response size.'
+        Cause = 'A proxy or caching appliance is altering range requests.'
+        Repairs = @('WinHttpProxy')
+        Advice = @('Exclude Windows Update URLs from proxy caching.') }
+    '0x80070570' = @{ Name = 'ERROR_FILE_CORRUPT'; Category = 'Disk'
+        Meaning = 'A file or directory is corrupted and unreadable.'
+        Cause = 'File system or disk errors.'
+        Repairs = @('ResetComponents', 'ManifestRepair')
+        Advice = @('Run chkdsk C: /scan, and check the disk health (SMART).') }
+    '0x80070017' = @{ Name = 'ERROR_CRC'; Category = 'Disk'
+        Meaning = 'Data error (cyclic redundancy check).'
+        Cause = 'A failing disk or a damaged download.'
+        Repairs = @('ResetComponents')
+        Advice = @('Run chkdsk C: /scan and check the disk health before anything else.') }
+    '0x8007139F' = @{ Name = 'ERROR_INVALID_STATE'; Category = 'Services'
+        Meaning = 'The group or resource is not in the correct state.'
+        Cause = 'Update services or the update cache are in an inconsistent state.'
+        Repairs = @('Services', 'ResetComponents') }
+    '0x80070424' = @{ Name = 'ERROR_SERVICE_DOES_NOT_EXIST'; Category = 'Services'
+        Meaning = 'A required service does not exist.'
+        Cause = 'An update service was deleted or its registration damaged.'
+        Repairs = @('ServiceRegistry', 'ManifestRepair')
+        Advice = @('If repair cannot restore it, run a repair install (InPlaceRepair).') }
+    '0x8007041D' = @{ Name = 'ERROR_SERVICE_REQUEST_TIMEOUT'; Category = 'Services'
+        Meaning = 'A service did not respond in time.'
+        Cause = 'A hung update service or a very slow system.'
+        Repairs = @('Services', 'ResetComponents') }
+    '0x8007045B' = @{ Name = 'ERROR_SHUTDOWN_IN_PROGRESS'; Category = 'Reboot'
+        Meaning = 'A system shutdown is in progress.'
+        Cause = 'The update ran while the machine was shutting down.'
+        Repairs = @()
+        Advice = @('Let the restart finish, then retry.') }
+    '0x800705AA' = @{ Name = 'ERROR_NO_SYSTEM_RESOURCES'; Category = 'Resources'
+        Meaning = 'Insufficient system resources.'
+        Cause = 'Low memory or exhausted kernel resources.'
+        Repairs = @()
+        Advice = @('Restart, close heavy workloads and retry.') }
+    '0x80070308' = @{ Name = 'ERROR_REQUEST_OUT_OF_SEQUENCE'; Category = 'Reboot'
+        Meaning = 'The request is out of sequence.'
+        Cause = 'An earlier update is waiting for a restart.'
+        Repairs = @()
+        Advice = @('Restart the computer and retry.') }
+
     # ---- Feature update / setup ----
     '0xC1900101' = @{ Name = 'SETUP_ROLLBACK (driver)'; Category = 'Setup'
         Meaning = 'A driver caused the feature update to roll back.'
@@ -312,7 +448,7 @@ function Get-UFErrorInfo {
     $facilityNum = ($n -shr 16) -band 0x1FFF
     $facility = switch ($facilityNum) {
         7 { 'Win32' } 9 { 'Security' } 11 { 'Certificates/Trust' } 12 { 'Internet (WinINet/WinHTTP)' }
-        15 { 'Setup API / CBS' } 32 { 'BITS' } 36 { 'Windows Update' } default { "0x{0:X}" -f $facilityNum }
+        15 { 'Setup API / CBS' } 32 { 'BITS' } 36 { 'Windows Update' } 25 { 'BITS (HTTP)' } 208 { 'Delivery Optimization' } default { "0x{0:X}" -f $facilityNum }
     }
     if (($n -shr 16) -eq 0xC190) { $facility = 'Windows Setup' }
     $entry = $script:UFErrorCodes[$norm]
@@ -326,18 +462,20 @@ function Get-UFErrorInfo {
             Meaning = $entry.Meaning; Cause = $entry.Cause; Repairs = @($entry.Repairs); Advice = $advice; Reference = $ref
         }
     }
-    # Generic guidance by facility for codes we don't list individually.
-    $repairs = @()
+    # Not individually documented: use the full name table, the range rules, and the Windows message text.
+    $named = $script:UFErrorNames[$norm]
+    $range = Get-UFErrorRange -Code $norm
+    $sysMsg = Get-UFSystemMessage -HResult $n
+    $name = 'Not in catalog'
+    if ($named) { $name = $named.Name }
+    $meaning = ('Facility {0}, code 0x{1:X4}.' -f $facility, ($n -band 0xFFFF))
+    if ($named) { $meaning = $named.Meaning } elseif ($sysMsg) { $meaning = $sysMsg }
     $cause = 'No specific guidance for this code.'
-    switch ($facilityNum) {
-        36 { $repairs = @('ResetComponents'); $cause = 'A Windows Update Agent error. Resetting the update components is the usual first fix.' }
-        15 { $repairs = @('DismRestore', 'Sfc'); $cause = 'A servicing (CBS) error. Component store repair is the usual first fix.' }
-        12 { $repairs = @('WinHttpProxy'); $cause = 'A network error reaching the update service.' }
-        32 { $repairs = @('BitsQueue'); $cause = 'A BITS download error.' }
-    }
+    $repairs = @()
+    $category = 'Unknown'
+    if ($range) { $cause = $range.Cause; $repairs = @($range.Repairs); $category = $range.Category }
     [pscustomobject]@{
-        Code = $norm; Known = $false; Name = 'Not in catalog'; Category = 'Unknown'; Facility = $facility
-        Meaning = ('Facility {0}, code 0x{1:X4}.' -f $facility, ($n -band 0xFFFF)); Cause = $cause
-        Repairs = $repairs; Advice = @(); Reference = $script:UFRefErrors
+        Code = $norm; Known = [bool] $named; Name = $name; Category = $category; Facility = $facility
+        Meaning = $meaning; Cause = $cause; Repairs = $repairs; Advice = @(); Reference = $script:UFRefErrors
     }
 }

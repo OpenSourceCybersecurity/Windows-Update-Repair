@@ -99,6 +99,11 @@ function Get-UFRepairPlan {
     foreach ($id in $Exclude) { [void] $reasons.Remove($id) }
     # ResetComponents already clears the BITS queue.
     if ($reasons.ContainsKey('ResetComponents') -and $reasons.ContainsKey('BitsQueue') -and -not $Only) { [void] $reasons.Remove('BitsQueue') }
+    # ManifestRepair runs DISM itself, with better sources.
+    if ($reasons.ContainsKey('ManifestRepair') -and $reasons.ContainsKey('DismRestore') -and -not $Only) {
+        $reasons['ManifestRepair'] = @($reasons['ManifestRepair']) + @($reasons['DismRestore'])
+        [void] $reasons.Remove('DismRestore')
+    }
 
     $maxRank = $script:UFLevelRank[$Level]
     $selected = New-Object System.Collections.ArrayList
@@ -459,8 +464,13 @@ function Repair-UFDismRestore {
     param([hashtable] $Context)
     $dismArgs = @('/Cleanup-Image', '/RestoreHealth')
     if ($Context.Source) {
-        $src = ConvertTo-UFDismSource -Source $Context.Source
-        $dismArgs += @("/Source:$src", '/LimitAccess')
+        if ($script:UFDryRun) {
+            $dismArgs += @("/Source:$($Context.Source)", '/LimitAccess')
+        } else {
+            $plat = Get-UFPlatform
+            $u = Resolve-UFUserSource -Source $Context.Source -Build $plat.Build -EditionId $plat.EditionId -WorkDir (Join-Path $script:UFState.RunDir 'sources')
+            $dismArgs += @($u.DismSources | ForEach-Object { "/Source:$_" }) + '/LimitAccess'
+        }
     }
     Write-UFLog -Level Info -Message 'DISM /RestoreHealth can take 10 to 40 minutes and may look stuck at 62% or 84%. That is normal.'
     $r = Invoke-UFStep -Description ("run dism {0}" -f ($dismArgs -join ' ')) -Action { Invoke-UFDism -Arguments $dismArgs }

@@ -72,7 +72,24 @@ jobs:
           if ($LASTEXITCODE -gt 1) { exit $LASTEXITCODE }
           exit 0
       - name: Explain codes
-        run: ./WindowsUpdateRepair.ps1 -Explain 0x800f081f,0x80070643,0x80249999
+        run: ./WindowsUpdateRepair.ps1 -Explain 0x800f081f,0x800f0831,0x80073712,0x80070643,0x8024a105,0xc1900101,0x80249999
+      - name: Live lookup of this machine's update in the Microsoft Update Catalog
+        run: |
+          Import-Module ./src/WindowsUpdateRepair/WindowsUpdateRepair.psd1 -Force
+          $r = & (Get-Module WindowsUpdateRepair) {
+              $p = Get-UFPlatform
+              $s = Test-UFSupportedPlatform -Platform $p
+              if (-not $s.Supported) { throw $s.Reason }
+              $kb = Resolve-UFKbForBuild -Build $p.Build -Ubr $p.Ubr -Server:$s.IsServer -Mode AtMost
+              if (-not $kb) { throw ("No update found on the release information page for {0}.{1}" -f $p.Build, $p.Ubr) }
+              $f = Get-UFCatalogFiles -Kb $kb -Architecture $p.Architecture -Server:$s.IsServer -DisplayVersion $p.DisplayVersion
+              [pscustomobject]@{ Os = ('{0} {1}.{2} {3}' -f $s.Family, $p.Build, $p.Ubr, $p.Architecture); Kb = $kb; Title = $f.Title; Urls = $f.Urls }
+          }
+          Write-Host ("OS:    {0}" -f $r.Os)
+          Write-Host ("KB:    {0}" -f $r.Kb)
+          Write-Host ("Title: {0}" -f $r.Title)
+          $r.Urls | ForEach-Object { Write-Host ("File:  {0}" -f $_) }
+          if (-not ($r.Urls | Where-Object { $_ -match '\.(msu|cab)$' })) { throw 'The catalog gave no update package URL' }
       - name: Dry run of every repair
         run: |
           ./WindowsUpdateRepair.ps1 -Fix -All -Level Deep -DryRun -Yes -IgnorePendingReboot -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/dryrun"
@@ -106,5 +123,84 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: reports-${{ matrix.shell }}
+          path: ${{ runner.temp }}/reports
+          if-no-files-found: ignore
+
+  # End to end: break a component manifest in WinSxS on purpose, stop DISM from using Windows Update as a repair
+  # source (as on a WSUS-managed server), then check ManifestRepair finds the damage in CBS.log, fetches the
+  # matching cumulative update from the Microsoft Update Catalog and repairs the store from it.
+  manifest-repair-e2e:
+    name: Break a manifest and repair it (powershell)
+    runs-on: windows-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - name: Healthy store first
+        run: |
+          ./WindowsUpdateRepair.ps1 -Fix -Only ManifestRepair -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -NoDownload -ReportPath "$env:RUNNER_TEMP/reports/healthy"
+          $j = Get-Content "$env:RUNNER_TEMP/reports/healthy/repair-report.json" -Raw | ConvertFrom-Json
+          $m = $j.Repairs | Where-Object Id -eq 'ManifestRepair'
+          Write-Host ("ManifestRepair: {0} - {1}" -f $m.Status, $m.Message)
+          if ($m.Status -ne 'Done') { throw 'ManifestRepair failed on the untouched runner' }
+      - name: Break a component manifest
+        run: |
+          $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          $ver = '10.0.{0}.{1}' -f $cv.CurrentBuildNumber, $cv.UBR
+          $skip = 'servicing|cbs|dism|wcp|kernel|boot|ntfs|registry|setup|deploy|smss|winlogon|lsa|crypt|security|update|trusted|wim|pnp|shell|explorer|powershell|dotnet|netfx|clr|rpc|svchost|ntdll|kernelbase|combase|ole|msvcrt|ucrt|bits|wuau|uso|winrm|tcpip|dns|dhcp|net'
+          $all = @(Get-ChildItem "$env:windir\WinSxS\Manifests" -Filter "amd64_microsoft-windows-*_$($ver)_*.manifest")
+          Write-Host ("{0} component manifests at {1}" -f $all.Count, $ver)
+          $pick = $all | Where-Object { $_.Name -notmatch $skip } | Sort-Object Length | Select-Object -First 1
+          if (-not $pick) { throw "No component manifest at $ver to break" }
+          $path = $pick.FullName
+          Write-Host "Breaking $path"
+          takeown /f $path /a | Out-Null
+          icacls $path /grant '*S-1-5-32-544:F' | Out-Null
+          $bytes = [IO.File]::ReadAllBytes($path)
+          $mid = [int] ($bytes.Length / 2)
+          for ($i = $mid; $i -lt [Math]::Min($bytes.Length, $mid + 32); $i++) { $bytes[$i] = $bytes[$i] -bxor 0xFF }
+          [IO.File]::WriteAllBytes($path, $bytes)
+          Set-Content -LiteralPath "$env:RUNNER_TEMP/broken.txt" -Value $pick.BaseName
+      - name: Stop DISM using Windows Update as a repair source
+        run: |
+          $k = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Servicing'
+          New-Item -Path $k -Force | Out-Null
+          New-ItemProperty -Path $k -Name UseWindowsUpdate -PropertyType DWord -Value 2 -Force | Out-Null
+      - name: ManifestRepair
+        run: |
+          ./WindowsUpdateRepair.ps1 -Fix -Only ManifestRepair -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/e2e"
+          $j = Get-Content "$env:RUNNER_TEMP/reports/e2e/repair-report.json" -Raw | ConvertFrom-Json
+          $m = $j.Repairs | Where-Object Id -eq 'ManifestRepair'
+          Write-Host ("ManifestRepair: {0} - {1}" -f $m.Status, $m.Message)
+          $j.RepairDetails | ConvertTo-Json -Depth 5 | Write-Host
+          $broken = (Get-Content "$env:RUNNER_TEMP/broken.txt" -Raw).Trim()
+          $found = @($j.RepairDetails.ManifestFound) -join "`n"
+          if ($found -notmatch [regex]::Escape(($broken -split '_')[1])) { throw "CBS.log analysis did not name the broken component $broken" }
+          if ($m.Status -ne 'Done') { throw 'ManifestRepair did not repair the store' }
+      - name: Store is healthy again
+        run: |
+          $out = dism.exe /Online /English /Cleanup-Image /ScanHealth | Out-String
+          Write-Host $out
+          if ($out -notmatch 'No component store corruption detected') { throw 'The component store is still damaged' }
+      - name: Remove the test policy
+        if: always()
+        run: Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Servicing' -Name UseWindowsUpdate -ErrorAction SilentlyContinue
+      - name: Collect logs
+        if: always()
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'reports/runs'
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          $runs = 'C:/ProgramData/WindowsUpdateRepair/runs'
+          if (Test-Path $runs) { Get-ChildItem $runs -Directory | ForEach-Object { $d = Join-Path $dest $_.Name; New-Item -ItemType Directory $d -Force | Out-Null; Get-ChildItem $_.FullName -File | Copy-Item -Destination $d } }
+          Copy-Item "$env:windir/Logs/CBS/CBS.log" (Join-Path $env:RUNNER_TEMP 'reports/CBS.log') -ErrorAction SilentlyContinue
+          Copy-Item "$env:windir/Logs/DISM/dism.log" (Join-Path $env:RUNNER_TEMP 'reports/dism.log') -ErrorAction SilentlyContinue
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free -AutoSize | Out-String | Write-Host
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-manifest-e2e
           path: ${{ runner.temp }}/reports
           if-no-files-found: ignore
