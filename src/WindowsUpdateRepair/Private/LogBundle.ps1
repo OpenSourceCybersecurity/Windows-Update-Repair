@@ -99,13 +99,15 @@ function New-UFLogBundle {
                 @{ Key = 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\SessionsPending'; File = 'CBS-SessionsPending.reg' }
                 @{ Key = 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Servicing'; File = 'policy-Servicing.reg' }
                 @{ Key = 'HKLM\SOFTWARE\Microsoft\PolicyManager\current\device\Update'; File = 'MDM-Update.reg' }
+                @{ Key = 'HKLM\SYSTEM\CurrentControlSet\Control\SecureBoot'; File = 'SecureBoot.reg' }
+                @{ Key = 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\TargetVersionUpgradeExperienceIndicators'; File = 'UpgradeIndicators.reg' }
             )) {
             [void] (Invoke-UFNative -FilePath 'reg.exe' -ArgumentList @('export', $k.Key, (Join-Path $cfg $k.File), '/y') -TimeoutSec 60)
         }
         Save-UFCommandOutput -Path (Join-Path $cfg 'os.txt') -Script { Get-UFPlatform | Format-List; Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, BuildNumber, OSArchitecture, InstallDate, LastBootUpTime, FreePhysicalMemory }
         Save-UFCommandOutput -Path (Join-Path $cfg 'hotfixes.txt') -Script { Get-HotFix | Sort-Object InstalledOn | Format-Table HotFixID, Description, InstalledOn, InstalledBy -AutoSize }
         Save-UFCommandOutput -Path (Join-Path $cfg 'packages.txt') -Script { Get-WindowsPackage -Online | Sort-Object PackageState, PackageName | Format-Table PackageState, ReleaseType, InstallTime, PackageName -AutoSize }
-        Save-UFCommandOutput -Path (Join-Path $cfg 'update-history.txt') -Script { (Get-UFUpdateHistory -Days 3650).Items | Format-Table Date, Result, HResult, Kb, Title -AutoSize }
+        Save-UFCommandOutput -Path (Join-Path $cfg 'update-history.txt') -Script { (Get-UFUpdateHistory -Max 500).Items | Format-Table Date, Result, HResult, Kb, Title -AutoSize }
         Save-UFCommandOutput -Path (Join-Path $cfg 'services.txt') -Script { Get-CimInstance Win32_Service | Where-Object { $_.Name -match '^(wuauserv|bits|cryptsvc|trustedinstaller|usosvc|dosvc|waasmedicsvc|msiserver|appidsvc|rpcss|eventlog|w32time)$' } | Format-Table Name, StartMode, State, StartName, PathName -AutoSize }
         Save-UFCommandOutput -Path (Join-Path $cfg 'disks.txt') -Script { Get-Volume | Format-Table DriveLetter, FileSystemLabel, FileSystem, SizeRemaining, Size -AutoSize; Get-Partition | Format-Table DiskNumber, PartitionNumber, Type, GptType, Size -AutoSize }
         Save-UFCommandOutput -Path (Join-Path $cfg 'winhttp-proxy.txt') -Script { Get-UFWinHttpProxy | Format-List }

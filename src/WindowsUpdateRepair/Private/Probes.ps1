@@ -490,6 +490,8 @@ function Get-UFFacts {
         Ifeo       = { @(Get-UFIfeoState) }
         Firewall   = { @(Get-UFFirewallBlockState) }
         Metered    = { Get-UFMeteredState }
+        SecureBoot = { Get-UFSecureBootState }
+        Upgrade    = { @(Get-UFUpgradeIndicators) }
     }
     foreach ($name in $steps.Keys) {
         Write-UFLog -Level Step -Message ("Checking {0}" -f $name.ToLowerInvariant())

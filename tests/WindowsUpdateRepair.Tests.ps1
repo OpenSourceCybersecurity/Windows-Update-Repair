@@ -4,7 +4,7 @@
 BeforeAll {
     $root = Join-Path (Split-Path -Parent $PSScriptRoot) 'src/WindowsUpdateRepair'
     $script:UFVersion = 'test'
-    foreach ($f in 'Core', 'Platform', 'ErrorCodes', 'ErrorNames', 'Probes', 'Cbs', 'Source', 'Analyzers', 'Repairs', 'AdvancedRepairs', 'Blockers', 'LogBundle', 'Undo', 'Report') {
+    foreach ($f in 'Core', 'Platform', 'ErrorCodes', 'ErrorNames', 'Probes', 'Cbs', 'Source', 'Analyzers', 'Repairs', 'AdvancedRepairs', 'Blockers', 'Lifecycle', 'SecureBoot', 'Defender', 'LogBundle', 'Undo', 'Report') {
         . (Join-Path $root "Private/$f.ps1")
     }
     . (Join-Path $root 'Public/Public.ps1')
@@ -641,5 +641,208 @@ Describe 'Full error coverage' {
     It 'only recommends repairs that exist, in every range rule' {
         $ids = (Get-UFRepairCatalog).Id
         foreach ($r in $script:UFErrorRanges) { foreach ($x in $r.Repairs) { $ids | Should -Contain $x -Because $r.Prefix } }
+    }
+}
+
+Describe 'Static checks over the source' {
+    BeforeAll {
+        $repo = Split-Path -Parent $PSScriptRoot
+        $script:SrcFiles = @(Get-ChildItem -Path (Join-Path $repo 'src') -Recurse -Include '*.ps1', '*.psm1') +
+            @(Get-Item -LiteralPath (Join-Path $repo 'WindowsUpdateRepair.ps1')) +
+            @(Get-ChildItem -Path (Join-Path $repo 'tests/ci'), (Join-Path $repo 'tools') -Filter '*.ps1')
+        $script:Defs = @{}
+        $script:Parsed = @()
+        foreach ($f in $script:SrcFiles) {
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref] $null, [ref] $null)
+            $script:Parsed += , @($f.Name, $ast)
+            foreach ($fn in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+                $names = @()
+                if ($fn.Body.ParamBlock) { $names += @($fn.Body.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath }) }
+                if ($fn.Parameters) { $names += @($fn.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath }) }
+                $script:Defs[$fn.Name] = $names
+            }
+        }
+        $script:CommonParams = 'Verbose', 'Debug', 'ErrorAction', 'WarningAction', 'InformationAction', 'ErrorVariable', 'WarningVariable', 'InformationVariable', 'OutVariable', 'OutBuffer', 'PipelineVariable', 'WhatIf', 'Confirm', 'ProgressAction'
+    }
+    It 'calls only tool functions that exist' {
+        $bad = @(foreach ($p in $script:Parsed) {
+                foreach ($c in $p[1].FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+                    $n = $c.GetCommandName()
+                    if ($n -match '^[A-Za-z]+-UF[A-Za-z]+$' -and -not $script:Defs.ContainsKey($n)) { '{0}:{1} {2}' -f $p[0], $c.Extent.StartLineNumber, $n }
+                }
+            })
+        $bad | Should -BeNullOrEmpty
+    }
+    It 'passes only parameters that the called tool function defines' {
+        $bad = @(foreach ($p in $script:Parsed) {
+                foreach ($c in $p[1].FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+                    $n = $c.GetCommandName()
+                    if (-not $n -or -not $script:Defs.ContainsKey($n)) { continue }
+                    foreach ($el in @($c.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] })) {
+                        $m = @(@($script:Defs[$n]) + $script:CommonParams | Where-Object { $_ -like ($el.ParameterName + '*') })
+                        if ($m.Count -eq 0 -or ($m.Count -gt 1 -and $m -notcontains $el.ParameterName)) { '{0}:{1} {2} -{3}' -f $p[0], $el.Extent.StartLineNumber, $n, $el.ParameterName }
+                    }
+                }
+            })
+        $bad | Should -BeNullOrEmpty
+    }
+    It 'recommends only repairs that exist, in every analyzer' {
+        $ids = @((Get-UFRepairCatalog).Id)
+        $bad = @(foreach ($p in $script:Parsed) {
+                foreach ($c in $p[1].FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] -and $args[0].GetCommandName() -eq 'New-UFFinding' }, $true)) {
+                    $els = @($c.CommandElements)
+                    for ($i = 0; $i -lt $els.Count - 1; $i++) {
+                        if ($els[$i] -is [System.Management.Automation.Language.CommandParameterAst] -and $els[$i].ParameterName -eq 'Recommends') {
+                            foreach ($s in $els[$i + 1].FindAll({ $args[0] -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $args[0].StringConstantType -ne 'BareWord' }, $true)) {
+                                if ($ids -notcontains $s.Value) { '{0}:{1} {2}' -f $p[0], $s.Extent.StartLineNumber, $s.Value }
+                            }
+                        }
+                    }
+                }
+            })
+        $bad | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'End of servicing' {
+    It 'reports <Name> as <Expect> on <Today>' -ForEach @(
+        @{ Name = '23H2 Pro'; Platform = @{ Build = 22631; DisplayVersion = '23H2'; EditionId = 'Professional'; InstallType = 'Client' }; Today = '2026-12-19'; Expect = 'OS-EOS' }
+        @{ Name = '23H2 Enterprise'; Platform = @{ Build = 22631; DisplayVersion = '23H2'; EditionId = 'Enterprise'; InstallType = 'Client' }; Today = '2026-12-19'; Expect = 'OS-EOS' }
+        @{ Name = '23H2 Enterprise early'; Platform = @{ Build = 22631; DisplayVersion = '23H2'; EditionId = 'Enterprise'; InstallType = 'Client' }; Today = '2026-09-01'; Expect = 'OS-EOS-SOON' }
+        @{ Name = '24H2 Home'; Platform = @{ Build = 26100; DisplayVersion = '24H2'; EditionId = 'Core'; InstallType = 'Client' }; Today = '2026-12-19'; Expect = 'OS-EOS' }
+        @{ Name = '24H2 Education'; Platform = @{ Build = 26100; DisplayVersion = '24H2'; EditionId = 'Education'; InstallType = 'Client' }; Today = '2026-12-19'; Expect = '' }
+        @{ Name = '24H2 Pro Education'; Platform = @{ Build = 26100; DisplayVersion = '24H2'; EditionId = 'ProfessionalEducation'; InstallType = 'Client' }; Today = '2026-12-19'; Expect = 'OS-EOS' }
+        @{ Name = '25H2 Pro'; Platform = @{ Build = 26200; DisplayVersion = '25H2'; EditionId = 'Professional'; InstallType = 'Client' }; Today = '2026-12-19'; Expect = '' }
+        @{ Name = 'LTSC 2024'; Platform = @{ Build = 26100; DisplayVersion = '24H2'; EditionId = 'EnterpriseS'; InstallType = 'Client' }; Today = '2026-12-19'; Expect = '' }
+        @{ Name = 'Server 2022'; Platform = @{ Build = 20348; DisplayVersion = '21H2'; EditionId = 'ServerDatacenter'; InstallType = 'Server' }; Today = '2026-12-19'; Expect = '' }
+        @{ Name = 'Server 23H2'; Platform = @{ Build = 25398; DisplayVersion = '23H2'; EditionId = 'ServerDatacenter'; InstallType = 'Server Core' }; Today = '2026-12-19'; Expect = 'OS-EOS' }
+        @{ Name = 'Server 2025'; Platform = @{ Build = 26100; DisplayVersion = '24H2'; EditionId = 'ServerStandard'; InstallType = 'Server' }; Today = '2026-12-19'; Expect = '' }
+        @{ Name = 'future build'; Platform = @{ Build = 29999; DisplayVersion = '27H2'; EditionId = 'Professional'; InstallType = 'Client' }; Today = '2026-12-19'; Expect = '' }
+    ) {
+        $f = @(Test-UFLifecycleFacts -Platform ([pscustomobject] $Platform) -Today ([datetime] $Today))
+        if ($Expect) { $f.Id | Should -Be $Expect } else { $f | Should -BeNullOrEmpty }
+    }
+    It 'falls back to the build when DisplayVersion is missing' {
+        $l = Get-UFLifecycle -Platform ([pscustomobject]@{ Build = 22000; DisplayVersion = $null; EditionId = 'Professional'; InstallType = 'Client' }) -Today ([datetime] '2026-12-19')
+        $l.Known | Should -BeTrue
+        $l.Expired | Should -BeTrue
+        $l.End | Should -Be '2023-10-10'
+    }
+    It 'maps multi-session to the Enterprise timeline' {
+        Get-UFServicingTrack -EditionId 'ServerRdsh' -InstallType 'Client' | Should -Be 'Enterprise'
+        Get-UFServicingTrack -EditionId 'IoTEnterpriseS' | Should -Be 'IoTLtsc'
+        Get-UFServicingTrack -EditionId 'ProfessionalWorkstation' | Should -Be 'HomePro'
+    }
+    It 'is part of the full analysis' {
+        $facts = New-TestFacts -Override @{ Platform = [pscustomobject]@{ Build = 22631; Ubr = 6000; InstallType = 'Client'; EditionId = 'Professional'; DisplayVersion = '23H2'; Architecture = 'AMD64' } }
+        (Invoke-UFAnalysis -Facts $facts).Id | Should -Contain 'OS-EOS'
+    }
+}
+
+Describe 'Feature update holds' {
+    It 'turns RedReason tokens into plain words' {
+        $r = ConvertFrom-UFRedReason -RedReason 'TPM UEFISecureBoot CpuFms'
+        $r | Should -Contain 'TPM 2.0 missing or off'
+        $r | Should -Contain 'processor is not on the supported list'
+        ConvertFrom-UFRedReason -RedReason 'None' | Should -BeNullOrEmpty
+        ConvertFrom-UFRedReason -RedReason '' | Should -BeNullOrEmpty
+    }
+    It 'reports a safeguard hold on a newer target' {
+        $i = [pscustomobject]@{ Target = 'GE25H2'; GatedBlockId = '56318982'; GatedBlockReason = ''; RedReason = 'None'; UpgEx = 'Yellow'; DestBuildNum = '26200'; SystemDriveTooFull = '0' }
+        $f = @(Test-UFUpgradeFacts -Indicators @($i) -Platform ([pscustomobject]@{ Build = 26100; DisplayVersion = '24H2'; EditionId = 'Enterprise'; InstallType = 'Client' }) -Today ([datetime] '2026-12-19'))
+        $f.Count | Should -Be 1
+        $f[0].Id | Should -Be 'FEATURE-SAFEGUARD-GE25H2'
+        $f[0].Severity | Should -Be 'Info'
+        $f[0].Evidence[0] | Should -Match '56318982'
+    }
+    It 'warns when the running version is already out of support' {
+        $i = [pscustomobject]@{ Target = 'GE25H2'; GatedBlockId = 'None'; GatedBlockReason = ''; RedReason = 'TPM CpuFms'; UpgEx = 'Red'; DestBuildNum = '26200'; SystemDriveTooFull = '1' }
+        $f = @(Test-UFUpgradeFacts -Indicators @($i) -Platform ([pscustomobject]@{ Build = 22631; DisplayVersion = '23H2'; EditionId = 'Professional'; InstallType = 'Client' }) -Today ([datetime] '2026-12-19'))
+        $f.Count | Should -Be 1
+        $f[0].Id | Should -Be 'FEATURE-HW-BLOCK-GE25H2'
+        $f[0].Severity | Should -Be 'Warning'
+        $f[0].Detail | Should -Match 'TPM 2.0'
+        $f[0].Detail | Should -Match 'free space'
+    }
+    It 'ignores stale targets at or below the running build, and clean ones' {
+        $old = [pscustomobject]@{ Target = 'NI23H2'; GatedBlockId = '41332279'; GatedBlockReason = ''; RedReason = 'TPM'; UpgEx = 'Red'; DestBuildNum = '22631'; SystemDriveTooFull = '0' }
+        $clean = [pscustomobject]@{ Target = 'GE25H2'; GatedBlockId = 'None'; GatedBlockReason = 'None'; RedReason = 'None'; UpgEx = 'Green'; DestBuildNum = '26200'; SystemDriveTooFull = '0' }
+        Test-UFUpgradeFacts -Indicators @($old, $clean) -Platform ([pscustomobject]@{ Build = 26100; DisplayVersion = '24H2'; EditionId = 'Enterprise'; InstallType = 'Client' }) | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Secure Boot certificate updates' {
+    BeforeAll {
+        function New-SbState {
+            param($Enabled = $true, $Status = $null, $Err = $null, $ErrorEvent = $null, [object[]] $Events = @())
+            [pscustomobject]@{ Enabled = $Enabled; Reason = ''; Status = $Status; Error = $Err; ErrorEvent = $ErrorEvent; Capable = $null; AvailableUpdates = $null; AvailableUpdatesPolicy = $null; Events = $Events }
+        }
+        function New-SbEvent { param([int] $Id, [int] $DaysAgo) [pscustomobject]@{ Id = $Id; Time = (Get-Date).AddDays(-$DaysAgo); Message = '' } }
+    }
+    It 'says nothing when Secure Boot is off or the update is done' {
+        Test-UFSecureBootFacts -SecureBoot (New-SbState -Enabled $false) | Should -BeNullOrEmpty
+        Test-UFSecureBootFacts -SecureBoot (New-SbState -Status 'Updated') | Should -BeNullOrEmpty
+        Test-UFSecureBootFacts -SecureBoot (New-SbState -Events @((New-SbEvent 1801 9), (New-SbEvent 1808 2))) | Should -BeNullOrEmpty
+    }
+    It 'flags a device that has not started' {
+        $f = Test-UFSecureBootFacts -SecureBoot (New-SbState -Status 'NotStarted')
+        $f.Id | Should -Be 'SECUREBOOT-CERT-PENDING'
+        $f.Recommends | Should -Contain 'SecureBootCerts'
+    }
+    It 'treats firmware errors as blocked, with no repair to retry' {
+        $f = Test-UFSecureBootFacts -SecureBoot (New-SbState -Status 'InProgress' -Events @(New-SbEvent 1795 1))
+        $f.Id | Should -Be 'SECUREBOOT-CERT-BLOCKED'
+        $f.Recommends | Should -BeNullOrEmpty
+        ($f.Advice -join ' ') | Should -Match 'firmware'
+    }
+    It 'treats a BitLocker block as blocked and says how to get past it' {
+        $f = Test-UFSecureBootFacts -SecureBoot (New-SbState -Events @(New-SbEvent 1032 1))
+        $f.Id | Should -Be 'SECUREBOOT-CERT-BLOCKED'
+        ($f.Advice -join ' ') | Should -Match 'Suspend-BitLocker'
+    }
+    It 'offers the repair when the update fails in a way Windows can retry' {
+        $f = Test-UFSecureBootFacts -SecureBoot (New-SbState -Status 'InProgress' -Err 2147942402 -ErrorEvent 1796)
+        $f.Id | Should -Be 'SECUREBOOT-CERT-FAILED'
+        $f.Evidence | Should -Contain 'Error: 0x80070002'
+        $f.Recommends | Should -Contain 'SecureBootCerts'
+    }
+    It 'asks for a restart when one is pending' {
+        (Test-UFSecureBootFacts -SecureBoot (New-SbState -Status 'InProgress')).Id | Should -Be 'SECUREBOOT-CERT-RESTART'
+        (Test-UFSecureBootFacts -SecureBoot (New-SbState -Events @(New-SbEvent 1800 1))).Id | Should -Be 'SECUREBOOT-CERT-RESTART'
+    }
+    It 'notices a failure after an earlier success' {
+        (Get-UFSecureBootVerdict -SecureBoot (New-SbState -Status 'Updated' -Events @((New-SbEvent 1808 9), (New-SbEvent 1796 1)))).State | Should -Be 'Failing'
+    }
+    It 'keeps the repair opt-in only' {
+        $r = Get-UFRepairCatalog | Where-Object Id -EQ 'SecureBootCerts'
+        $r.Manual | Should -BeTrue
+        $r.Reversible | Should -BeFalse
+        (Get-UFRepairPlan -Findings @() -All -Level Deep).Selected.Id | Should -Not -Contain 'SecureBootCerts'
+    }
+}
+
+Describe 'Microsoft Defender update failures' {
+    BeforeAll {
+        function New-H { param([string] $Title, [string] $Result, [int] $DaysAgo, [string] $Code = '0x80070643') [pscustomobject]@{ Date = (Get-Date).AddDays(-$DaysAgo); Title = $Title; Operation = 'Install'; Result = $Result; HResult = $Code; Kb = $null } }
+        $script:Sig = 'Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.421.1234.0) - Current Channel (Broad)'
+    }
+    It 'finds recent failures with no later success' {
+        $h = [pscustomobject]@{ Available = $true; Items = @((New-H $script:Sig 'Failed' 1), (New-H $script:Sig 'Failed' 3 '0x80240022'), (New-H $script:Sig 'Succeeded' 10)) }
+        $f = Test-UFDefenderFacts -History $h
+        $f.Id | Should -Be 'DEFENDER-UPDATE'
+        $f.Recommends | Should -Contain 'DefenderUpdate'
+        $f.Detail | Should -Match '0x80240022'
+    }
+    It 'stays quiet once a later Defender update succeeded' {
+        $h = [pscustomobject]@{ Available = $true; Items = @((New-H $script:Sig 'Failed' 3), (New-H $script:Sig 'Succeeded' 1)) }
+        Test-UFDefenderFacts -History $h | Should -BeNullOrEmpty
+    }
+    It 'ignores old failures and other updates' {
+        $h = [pscustomobject]@{ Available = $true; Items = @((New-H $script:Sig 'Failed' 60), (New-H '2026-12 Cumulative Update for Windows 11 Version 25H2 for x64-based Systems (KB5070000)' 'Failed' 1)) }
+        Test-UFDefenderFacts -History $h | Should -BeNullOrEmpty
+    }
+    It 'also covers the antimalware platform update' {
+        $h = [pscustomobject]@{ Available = $true; Items = @(New-H 'Update for Microsoft Defender Antivirus antimalware platform - KB4052623 (Version 4.18.25110.5)' 'Failed' 2) }
+        (Test-UFDefenderFacts -History $h).Id | Should -Be 'DEFENDER-UPDATE'
     }
 }

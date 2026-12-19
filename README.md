@@ -43,6 +43,9 @@ If script execution is blocked, run it once with `powershell -ExecutionPolicy By
 | Feature updates | `setupact.log` and `setuperr.log` from the last upgrade attempt, with the extended code (`0xC1900101 - 0x4000D`) and the phase it failed in. EFI system partition too full to upgrade. |
 | Repeat failures | The same update failing again and again. A driver offer gets hidden; a cumulative update gets installed straight from the Microsoft Update Catalog. |
 | Update blockers | "Stop Windows Update" leftovers: Image File Execution Options hijacks of update programs, outbound firewall rules that block the update services, update servers that a DNS filter or hosts file answers with 0.0.0.0, and a metered connection. |
+| Support status | Whether this Windows version still gets monthly updates (by edition: Home and Pro, Enterprise and Education, LTSC, Server), and feature updates held back by a Microsoft safeguard hold or by missing hardware requirements (TPM, Secure Boot, CPU). |
+| Secure Boot | Whether the 2023 Secure Boot certificates and boot manager are applied (Microsoft's 2011 certificates expire in 2026), with the TPM-WMI events that say why not: firmware errors, BitLocker, a vulnerable boot manager, or a pending restart. |
+| Defender | Microsoft Defender security intelligence and platform updates (`KB2267602`, `KB4052623`) failing in Windows Update. |
 | Clock | Skew against a Microsoft endpoint (TLS and signatures fail when the clock is off). |
 | Interference | Third-party security software, WinRE status for `0x80070643`. |
 
@@ -50,7 +53,7 @@ Every finding has a severity, the evidence behind it, and the repairs and manual
 
 ## Repairs
 
-Repairs come in three levels. `-Level Standard` is the default; Deep repairs only run when you ask for them. "Manual" repairs only run when you name them with `-Only` (or `-All`).
+Repairs come in three levels. `-Level Standard` is the default; Deep repairs only run when you ask for them. "Manual" repairs only run when you name them with `-Only`; `-All` leaves them out.
 
 | Repair | Level | Undo | What it does |
 |---|---|---|---|
@@ -64,6 +67,7 @@ Repairs come in three levels. `-Level Standard` is the default; Deep repairs onl
 | `WinHttpProxy` | Deep | yes | Resets a stale machine-wide WinHTTP proxy. |
 | `ServiceSecurity` | Deep | yes | Resets BITS and Windows Update service permissions to the Windows defaults. |
 | `BitsQueue` | Safe | yes | Cancels BITS jobs and moves the BITS queue aside. |
+| `DefenderUpdate` | Safe | no | Clears Defender's cached dynamic signatures and updates through Defender's own client (`MpCmdRun`), falling back to the Microsoft Malware Protection Center. |
 | `WsusIdentity` | Standard, manual | yes | Resets `SusClientId` for cloned machines sharing one WSUS identity. |
 | `PolicyReset` | Deep, manual | yes | Exports and clears local Windows Update policy. |
 | `ResetComponents` | Standard | yes | Stops services, renames `SoftwareDistribution` and `catroot2` (kept as backups), clears BITS, starts services. |
@@ -78,6 +82,7 @@ Repairs come in three levels. `-Level Standard` is the default; Deep repairs onl
 | `CatalogInstall` | Standard | no | Downloads a cumulative update that keeps failing (or `-CatalogKB`) and its checkpoint update from the Microsoft Update Catalog and installs it with DISM, after the store is repaired. |
 | `HideUpdate` | Standard | yes | Hides an update that keeps failing so the rest can install (`-HideKB`, or the repeat failures it finds). |
 | `SetupDiag` | Safe | no | Downloads Microsoft SetupDiag (signature checked) and runs it on a failed feature update. |
+| `SecureBootCerts` | Deep, manual | no | Asks Windows to apply the 2023 Secure Boot certificates and boot manager now (the documented `AvailableUpdates = 0x5944` trigger and the `Secure-Boot-Update` task). Writes to firmware; back up the BitLocker recovery key first. Refuses when Group Policy or Intune manages it. |
 | `InPlaceRepair` | Deep, manual | no | Last resort: in-place repair upgrade from Windows media of the same build and edition. Keeps apps and files. Never restarts by itself. |
 | `Rescan` | Safe | no | Always last: runs a real update search to prove the agent works end to end. |
 
@@ -130,6 +135,9 @@ Each run lives in `C:\ProgramData\WindowsUpdateRepair\runs\<run id>\` with the l
 
 # A driver update keeps failing: hide it.
 .\WindowsUpdateRepair.ps1 -Fix -HideKB KB5040000
+
+# Secure Boot certificate update stuck at "not started": apply it now (firmware change, needs restarts).
+.\WindowsUpdateRepair.ps1 -Fix -Only SecureBootCerts
 
 # Nothing else worked: in-place repair upgrade from matching media (keeps apps and files).
 .\WindowsUpdateRepair.ps1 -Fix -Only InPlaceRepair -Source D:\Win11_24H2_English_x64.iso
@@ -198,7 +206,7 @@ Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
 ./tools/Build-ErrorCodeDoc.ps1   # after editing ErrorCodes.ps1 or ErrorNames.ps1
 ```
 
-The analyzers, planner, error catalog and parsers are pure functions with unit tests that run on any OS. CI also runs the real tool on disposable Windows Server 2025, Windows Server 2022 and Windows 11 Arm64 machines, on both PowerShell editions: a full diagnosis, a dry run of every repair, a real component reset followed by undo, planted update blockers (a hijack and a firewall rule) repaired and undone, a log bundle, and a live download and unpack of the machine's own cumulative update from the Microsoft Update Catalog. A separate end-to-end job breaks a component manifest in WinSxS on purpose, blocks Windows Update as a repair source, and checks that `ManifestRepair` finds it in CBS.log and repairs it, that DISM can repair from the catalog download alone, and that `CatalogInstall` handles a real package.
+The analyzers, planner, error catalog and parsers are pure functions with unit tests that run on any OS. CI also runs the real tool on disposable Windows Server 2025, Windows Server 2022 and Windows 11 Arm64 machines, on both PowerShell editions: a full diagnosis, a dry run of every repair (opt-in ones included), a real component reset followed by undo, a real Defender update repair, planted update blockers (a hijack and a firewall rule) repaired and undone, a log bundle, and a live download and unpack of the machine's own cumulative update from the Microsoft Update Catalog. A separate end-to-end job breaks a component manifest in WinSxS on purpose, blocks Windows Update as a repair source, and checks that `ManifestRepair` finds it in CBS.log and repairs it, that DISM can repair from the catalog download alone, and that `CatalogInstall` handles a real package.
 
 ## License
 

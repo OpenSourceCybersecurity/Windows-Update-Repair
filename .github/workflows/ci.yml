@@ -112,6 +112,23 @@ jobs:
           if (-not $j.DryRun) { throw 'Report is not marked as a dry run' }
           $bad = @($j.Repairs | Where-Object { $_.Status -notin 'DryRun' })
           if ($bad) { $bad | Format-Table | Out-String | Write-Host; throw 'Dry run changed status unexpectedly' }
+      - name: Dry run of the opt-in repairs
+        run: |
+          Import-Module ./src/WindowsUpdateRepair/WindowsUpdateRepair.psd1 -Force
+          $manual = @(Get-WindowsUpdateRepairCatalog | Where-Object Manual | ForEach-Object Id)
+          Write-Host ("Opt-in repairs: {0}" -f ($manual -join ', '))
+          ./WindowsUpdateRepair.ps1 -Fix -Only ($manual -join ',') -Level Deep -DryRun -Yes -IgnorePendingReboot -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/dryrun-manual"
+          $j = Get-Content "$env:RUNNER_TEMP/reports/dryrun-manual/repair-report.json" -Raw | ConvertFrom-Json
+          $bad = @($j.Repairs | Where-Object { $_.Status -notin 'DryRun' })
+          if ($bad) { $bad | Format-Table | Out-String | Write-Host; throw 'Dry run of an opt-in repair failed' }
+          $j.Repairs | Format-Table Id, Status, Message -AutoSize | Out-String -Width 250 | Write-Host
+      - name: Defender update repair, for real
+        run: |
+          ./WindowsUpdateRepair.ps1 -Fix -Only DefenderUpdate -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/defender"
+          $j = Get-Content "$env:RUNNER_TEMP/reports/defender/repair-report.json" -Raw | ConvertFrom-Json
+          $r = $j.Repairs | Where-Object Id -eq 'DefenderUpdate'
+          Write-Host ("DefenderUpdate: {0} - {1}" -f $r.Status, $r.Message)
+          if ($r.Status -ne 'Done') { throw "DefenderUpdate: $($r.Status) $($r.Message)" }
       - name: Reset components, then undo
         run: |
           $sd = Join-Path $env:windir 'SoftwareDistribution'
