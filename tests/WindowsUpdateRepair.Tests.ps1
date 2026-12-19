@@ -978,23 +978,21 @@ Describe 'Undo after a partial failure' {
         function Assert-UFSupportedPlatform { }
         function Test-UFIsAdmin { $true }
         function Get-UFDataRoot { $root }
-        $global:UndoCalls = @()
-        $global:FailSecond = $true
-        function Invoke-UFUndoChange { param($Change) $global:UndoCalls += $Change.Name; if ($Change.Name -eq 'second' -and $global:FailSecond) { throw 'locked' }; "put back $($Change.Name)" }
+        $fake = @{ Calls = New-Object System.Collections.ArrayList; FailSecond = $true }
+        function Invoke-UFUndoChange { param($Change) [void] $fake.Calls.Add($Change.Name); if ($Change.Name -eq 'second' -and $fake.FailSecond) { throw 'locked' }; "put back $($Change.Name)" }
         try {
             $r1 = @(Undo-WindowsUpdateRepair -Force)
             ($r1 | Where-Object RepairId -EQ 'B').Status | Should -Be 'Failed'
             ($r1 | Where-Object RepairId -EQ 'A').Status | Should -Be 'Done'
             (Get-UFRunList -Root $root)[0].Undone | Should -BeFalse
-            $global:UndoCalls = @()
-            $global:FailSecond = $false
+            $fake.Calls.Clear()
+            $fake.FailSecond = $false
             $r2 = @(Undo-WindowsUpdateRepair -Force)
-            $global:UndoCalls | Should -Be @('second')
+            @($fake.Calls) | Should -Be @('second')
             ($r2 | Where-Object RepairId -EQ 'A').Status | Should -Be 'Skipped'
             (Get-UFRunList -Root $root)[0].Undone | Should -BeTrue
         } finally {
             Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
-            Remove-Variable -Name UndoCalls, FailSecond -Scope Global -ErrorAction SilentlyContinue
         }
     }
 }
