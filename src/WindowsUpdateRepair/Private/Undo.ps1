@@ -57,7 +57,7 @@ function Invoke-UFWithServicesHeld {
             $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$n"
             $start = Get-UFRegistryValue -Path $key -Name 'Start'
             if ($null -ne $start -and $start -ne 4 -and -not $script:UFDryRun) {
-                Set-ItemProperty -LiteralPath $key -Name 'Start' -Value 4 -Type DWord -ErrorAction SilentlyContinue
+                try { Set-UFServiceStartValue -Name $n -Start 4 -Confirm:$false } catch { Write-UFLog -Level Debug -Message ("Hold {0}: {1}" -f $n, $_.Exception.Message) }
                 $saved += [pscustomobject]@{ Name = $n; Key = $key; Start = $start }
             }
             try { [void] (Stop-UFService -Name $n) } catch { Write-UFLog -Level Info -Message "$n did not stop; continuing." }
@@ -119,7 +119,7 @@ function Invoke-UFUndoChange {
         'ServiceStart' {
             $key = "HKLM:\SYSTEM\CurrentControlSet\Services\{0}" -f $Change.Name
             Invoke-UFStep -Description ("restore {0} start value {1}" -f $Change.Name, $Change.Start) -Action {
-                if ($null -ne $Change.Start) { Set-ItemProperty -LiteralPath $key -Name 'Start' -Value ([int] $Change.Start) -Type DWord -ErrorAction Stop }
+                if ($null -ne $Change.Start) { Set-UFServiceStartValue -Name $Change.Name -Start ([int] $Change.Start) -Confirm:$false }
                 if ($null -ne $Change.DelayedAutostart) { Set-ItemProperty -LiteralPath $key -Name 'DelayedAutostart' -Value ([int] $Change.DelayedAutostart) -Type DWord -ErrorAction Stop }
                 else { Remove-ItemProperty -LiteralPath $key -Name 'DelayedAutostart' -ErrorAction SilentlyContinue }
             }

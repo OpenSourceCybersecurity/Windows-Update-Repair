@@ -222,12 +222,24 @@ function Start-UFService {
     if ($svc.Status -eq 'Running') { return }
     Invoke-UFStep -Description "start service $Name" -Action {
         # A service that was stopped a moment ago can refuse to start while it finishes stopping; retry briefly.
+        $resynced = $false
         for ($i = 1; $i -le 4; $i++) {
             try {
                 Start-Service -Name $Name -ErrorAction Stop -WarningAction SilentlyContinue
                 return
             } catch {
                 $why = Get-UFExceptionText -Exception $_.Exception
+                # 1058 "disabled" while the service is not set to Disabled: the SCM and the registry disagree (a
+                # start value written straight to the registry, by this tool before or by another one). Set the
+                # registry's value again through the SCM once, which makes them agree, then retry.
+                if (-not $resynced -and $why -match 'Win32 error 1058') {
+                    $resynced = $true
+                    $reg = Get-UFRegistryValue -Path ("HKLM:\SYSTEM\CurrentControlSet\Services\{0}" -f $Name) -Name 'Start'
+                    if ($null -ne $reg -and [int] $reg -ne 4) {
+                        Write-UFLog -Level Info -Message ("{0} reports disabled (1058) but is set to start value {1}; setting it again through the Service Control Manager." -f $Name, $reg)
+                        try { Set-UFServiceStartValue -Name $Name -Start ([int] $reg) -Confirm:$false; $i-- ; continue } catch { Write-UFLog -Level Debug -Message ("Resync of {0}: {1}" -f $Name, $_.Exception.Message) }
+                    }
+                }
                 if ($i -eq 4) {
                     Write-UFLog -Level Warn -Message ("Could not start {0}: {1}{2}" -f $Name, $why, (Get-UFServiceStartError -Name $Name))
                     return
@@ -237,6 +249,34 @@ function Start-UFService {
             }
         }
     }
+}
+
+function ConvertTo-UFScStartMode {
+    <#
+    .SYNOPSIS
+    The sc.exe start= word for a registry Start value. Pure, so it is unit-tested.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [int] $Start)
+    switch ($Start) { 0 { 'boot' } 1 { 'system' } 2 { 'auto' } 3 { 'demand' } 4 { 'disabled' } default { throw "Unknown service start value $Start" } }
+}
+
+function Set-UFServiceStartValue {
+    <#
+    .SYNOPSIS
+    Sets a service's start type through the Service Control Manager (sc.exe config), so the running SCM and the
+    registry agree. Writing only the registry Start value left BITS refusing to start with error 1058 ("disabled")
+    on every CI machine while the SCM still reported it as automatic. Falls back to the registry where the SCM
+    refuses the change.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)] [string] $Name, [Parameter(Mandatory)] [int] $Start)
+    if (-not $PSCmdlet.ShouldProcess($Name, "Set start value $Start")) { return }
+    $mode = ConvertTo-UFScStartMode -Start $Start
+    $r = Invoke-UFNative -FilePath 'sc.exe' -ArgumentList @('config', $Name, 'start=', $mode) -TimeoutSec 30
+    if ($r.ExitCode -eq 0) { return }
+    Write-UFLog -Level Debug -Message ("sc config {0} start= {1} failed ({2}): {3}; writing the registry value instead" -f $Name, $mode, $r.ExitCode, ($r.Output + $r.Error).Trim())
+    Set-ItemProperty -LiteralPath ("HKLM:\SYSTEM\CurrentControlSet\Services\{0}" -f $Name) -Name 'Start' -Value $Start -Type DWord -ErrorAction Stop
 }
 
 function Get-UFExceptionText {
@@ -376,7 +416,7 @@ function Suspend-UFServiceStart {
         if ($null -eq $start -or $start -eq 4) { continue }
         Invoke-UFStep -Description "hold $n disabled during the reset" -Action {
             Add-UFChange -Type 'ServiceStart' -RepairId $RepairId -Data @{ Name = $n; Start = $start; DelayedAutostart = (Get-UFRegistryValue -Path $key -Name 'DelayedAutostart') }
-            Set-ItemProperty -LiteralPath $key -Name 'Start' -Value 4 -Type DWord -ErrorAction Stop
+            Set-UFServiceStartValue -Name $n -Start 4 -Confirm:$false
         }
         $saved += [pscustomobject]@{ Name = $n; Key = $key; Start = $start }
     }
@@ -388,7 +428,7 @@ function Resume-UFServiceStart {
     param([AllowEmptyCollection()] [object[]] $Saved = @())
     foreach ($s in $Saved) {
         Invoke-UFStep -Description ("restore {0} start value {1}" -f $s.Name, $s.Start) -Action {
-            try { Set-ItemProperty -LiteralPath $s.Key -Name 'Start' -Value ([int] $s.Start) -Type DWord -ErrorAction Stop }
+            try { Set-UFServiceStartValue -Name $s.Name -Start ([int] $s.Start) -Confirm:$false }
             catch { Write-UFLog -Level Error -Message ("Could not restore the start mode of {0}: {1}. Run Undo-WindowsUpdateRepair to fix it." -f $s.Name, $_.Exception.Message) }
         }
     }

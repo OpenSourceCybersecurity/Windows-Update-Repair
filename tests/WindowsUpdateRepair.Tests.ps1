@@ -667,6 +667,13 @@ Describe 'Full error coverage' {
     }
 }
 
+Describe 'Service start values' {
+    It 'maps registry start values to sc.exe words' {
+        @(0..4 | ForEach-Object { ConvertTo-UFScStartMode -Start $_ }) | Should -Be @('boot', 'system', 'auto', 'demand', 'disabled')
+        { ConvertTo-UFScStartMode -Start 7 } | Should -Throw
+    }
+}
+
 Describe 'Error text from exception chains' {
     It 'keeps every distinct message and the Win32 code' {
         $w = New-Object System.ComponentModel.Win32Exception 1058
