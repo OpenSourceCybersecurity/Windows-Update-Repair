@@ -8,7 +8,7 @@ The tool explains any code you give it (`-Explain 0x...`) in three layers:
 2. **Named codes**: every code in the Windows Update Agent (wuerror.h), servicing (CBS/PSFX), side-by-side, WinINet, BITS and Delivery Optimization ranges, with its symbolic name and meaning.
 3. **Range rules**: any other code is matched by prefix to a likely cause and first repair, and Windows supplies the system message where it has one.
 
-## Field-tested fixes (106 codes)
+## Field-tested fixes (108 codes)
 
 | Code | Name | Usual cause | Repairs |
 |---|---|---|---|
@@ -16,8 +16,9 @@ The tool explains any code you give it (`-Explain 0x...`) in three layers:
 | `0x80070002` | ERROR_FILE_NOT_FOUND | Interrupted or partial download in SoftwareDistribution, or a cleanup tool removed cached files. | `ResetComponents`, `ManifestRepair` |
 | `0x80070003` | ERROR_PATH_NOT_FOUND | Damaged SoftwareDistribution folder or a removed cache path. | `ResetComponents` |
 | `0x80070005` | E_ACCESSDENIED | Broken service permissions, security software blocking servicing, or wrong ACLs on update folders. | `ResetComponents`, `ServiceSecurity` |
+| `0x80070008` | ERROR_NOT_ENOUGH_MEMORY | The page file is off or tiny, or memory is exhausted by other programs. | `PageFile` |
 | `0x8007000D` | ERROR_INVALID_DATA | Corrupt download or datastore. | `ResetComponents`, `ManifestRepair` |
-| `0x8007000E` | E_OUTOFMEMORY | Low memory, a huge update datastore, or a long uptime with leaked resources. | `ResetComponents` |
+| `0x8007000E` | E_OUTOFMEMORY | The page file is off or tiny, low memory, a huge update datastore, or a long uptime with leaked resources. | `PageFile`, `ResetComponents` |
 | `0x80070017` | ERROR_CRC | A failing disk or a damaged download. | `ResetComponents` |
 | `0x80070020` | ERROR_SHARING_VIOLATION | Antivirus, backup or indexing software holding update files open. | `ResetComponents` |
 | `0x80070057` | E_INVALIDARG | Corrupt update metadata or bad registry values under the update policy keys. | `ResetComponents` |
@@ -33,6 +34,7 @@ The tool explains any code you give it (`-Explain 0x...`) in three layers:
 | `0x80070490` | ERROR_NOT_FOUND | Component store (WinSxS) corruption. | `ManifestRepair`, `Sfc` |
 | `0x80070570` | ERROR_FILE_CORRUPT | File system or disk errors. | `ResetComponents`, `ManifestRepair` |
 | `0x800705AA` | ERROR_NO_SYSTEM_RESOURCES | Low memory or exhausted kernel resources. | manual (see advice) |
+| `0x800705AF` | ERROR_COMMITMENT_MINIMUM | The page file is off, fixed at a small size, or on a nearly full drive. | `PageFile`, `FreeSpace` |
 | `0x800705B4` | ERROR_TIMEOUT | Slow or filtered connection to the update source, or a stuck service. | `ResetComponents`, `BitsQueue` |
 | `0x800705B9` | ERROR_XML_PARSE_ERROR | A corrupt manifest, MUM or update metadata file. | `ManifestRepair`, `ResetComponents` |
 | `0x80070643` | ERROR_INSTALL_FAILURE | MSI-based update failed (.NET, Defender platform), or the WinRE recovery partition is too small for a WinRE update such as KB5034441. | `Services`, `ResetComponents` |

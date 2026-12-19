@@ -176,6 +176,22 @@ jobs:
               Remove-Item -Path $ifeo -Recurse -Force -ErrorAction SilentlyContinue
               Remove-NetFirewallRule -Name 'WUR-CI-Block' -ErrorAction SilentlyContinue
           }
+      - name: Page file repair, then undo
+        run: |
+          # Takes effect only after a restart, which CI never does; this checks the settings and the undo trail.
+          function Get-Pf { $cs = Get-CimInstance Win32_ComputerSystem; [pscustomobject]@{ Auto = [bool] $cs.AutomaticManagedPagefile; Settings = @(Get-CimInstance Win32_PageFileSetting | ForEach-Object { '{0}={1}-{2}' -f $_.Name, $_.InitialSize, $_.MaximumSize }) -join ';' } }
+          $before = Get-Pf
+          Write-Host ("Before: automatic={0} settings={1}" -f $before.Auto, $before.Settings)
+          if ($before.Auto) { Write-Host 'This runner already lets Windows manage the page file; nothing to round-trip.'; exit 0 }
+          ./WindowsUpdateRepair.ps1 -Fix -Only PageFile -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/pagefile"
+          $mid = Get-Pf
+          Write-Host ("After repair: automatic={0} settings={1}" -f $mid.Auto, $mid.Settings)
+          if (-not $mid.Auto) { throw 'PageFile did not turn on automatic management' }
+          ./WindowsUpdateRepair.ps1 -Undo -Yes
+          $after = Get-Pf
+          Write-Host ("After undo: automatic={0} settings={1}" -f $after.Auto, $after.Settings)
+          if ($after.Auto -ne $before.Auto -or $after.Settings -ne $before.Settings) { throw 'Undo did not restore the page file settings' }
+          Write-Host 'Page file repair and undo round trip OK'
       - name: Collect run folders
         if: always()
         run: |

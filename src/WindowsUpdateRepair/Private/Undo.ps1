@@ -143,6 +143,10 @@ function Invoke-UFUndoChange {
             Invoke-UFStep -Description ("restore {0} from the backup" -f $Change.Path) -Action { Copy-Item -LiteralPath $Change.Backup -Destination $Change.Path -Force -ErrorAction Stop }
             return "Restored $($Change.Path)."
         }
+        'PageFileAuto' {
+            Invoke-UFStep -Description 'put the page file settings back' -Action { Restore-UFPageFileSettings -Change $Change }
+            return 'Put the page file settings back; restart for them to take effect.'
+        }
         'FirewallRuleDisabled' {
             Invoke-UFStep -Description ("turn firewall rule '{0}' back on" -f $Change.DisplayName) -Action { Enable-NetFirewallRule -Name $Change.Name -ErrorAction Stop }
             return "Turned firewall rule '$($Change.DisplayName)' back on."

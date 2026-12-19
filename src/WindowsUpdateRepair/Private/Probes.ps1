@@ -492,6 +492,7 @@ function Get-UFFacts {
         Metered    = { Get-UFMeteredState }
         SecureBoot = { Get-UFSecureBootState }
         Upgrade    = { @(Get-UFUpgradeIndicators) }
+        Memory     = { Get-UFMemoryState }
     }
     foreach ($name in $steps.Keys) {
         Write-UFLog -Level Step -Message ("Checking {0}" -f $name.ToLowerInvariant())

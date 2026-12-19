@@ -4,7 +4,7 @@
 BeforeAll {
     $root = Join-Path (Split-Path -Parent $PSScriptRoot) 'src/WindowsUpdateRepair'
     $script:UFVersion = 'test'
-    foreach ($f in 'Core', 'Platform', 'ErrorCodes', 'ErrorNames', 'Probes', 'Cbs', 'Source', 'Analyzers', 'Repairs', 'AdvancedRepairs', 'Blockers', 'Lifecycle', 'SecureBoot', 'Defender', 'LogBundle', 'Undo', 'Report') {
+    foreach ($f in 'Core', 'Platform', 'ErrorCodes', 'ErrorNames', 'Probes', 'Cbs', 'Source', 'Analyzers', 'Repairs', 'AdvancedRepairs', 'Blockers', 'Lifecycle', 'SecureBoot', 'Defender', 'Resources', 'LogBundle', 'Undo', 'Report') {
         . (Join-Path $root "Private/$f.ps1")
     }
     . (Join-Path $root 'Public/Public.ps1')
@@ -844,5 +844,37 @@ Describe 'Microsoft Defender update failures' {
     It 'also covers the antimalware platform update' {
         $h = [pscustomobject]@{ Available = $true; Items = @(New-H 'Update for Microsoft Defender Antivirus antimalware platform - KB4052623 (Version 4.18.25110.5)' 'Failed' 2) }
         (Test-UFDefenderFacts -History $h).Id | Should -Be 'DEFENDER-UPDATE'
+    }
+}
+
+Describe 'Memory and page file' {
+    BeforeAll {
+        function New-Mem {
+            param([bool] $Auto = $false, [int64] $PfMB = 0, [int64] $Ram = 8GB, [int64] $FreeCommit = 6GB)
+            [pscustomobject]@{
+                TotalPhysicalBytes = $Ram; FreePhysicalBytes = 2GB; CommitLimitBytes = $Ram + $PfMB * 1MB; FreeCommitBytes = $FreeCommit; AutomaticPageFile = $Auto
+                PageFiles = @(if ($PfMB) { [pscustomobject]@{ Name = 'C:\pagefile.sys'; AllocatedMB = $PfMB; CurrentMB = 10 } })
+                Settings = @()
+            }
+        }
+    }
+    It 'flags a page file that is turned off' {
+        $f = Test-UFMemoryFacts -Memory (New-Mem)
+        $f.Id | Should -Be 'MEM-NO-PAGEFILE'
+        $f.Recommends | Should -Contain 'PageFile'
+    }
+    It 'flags a tiny fixed page file on a small machine only' {
+        (Test-UFMemoryFacts -Memory (New-Mem -PfMB 256)).Id | Should -Be 'MEM-SMALL-PAGEFILE'
+        Test-UFMemoryFacts -Memory (New-Mem -PfMB 256 -Ram 32GB) | Should -BeNullOrEmpty
+    }
+    It 'says nothing when Windows manages the page file' {
+        Test-UFMemoryFacts -Memory (New-Mem -Auto $true -PfMB 4096) | Should -BeNullOrEmpty
+    }
+    It 'warns when committable memory is nearly gone' {
+        (Test-UFMemoryFacts -Memory (New-Mem -Auto $true -PfMB 4096 -FreeCommit 200MB)).Id | Should -Be 'MEM-COMMIT-LOW'
+    }
+    It 'sends out-of-memory codes to the page file repair' {
+        (Get-UFErrorInfo -Code '0x8007000E').Repairs | Should -Contain 'PageFile'
+        (Get-UFErrorInfo -Code '0x800705AF').Repairs | Should -Contain 'PageFile'
     }
 }

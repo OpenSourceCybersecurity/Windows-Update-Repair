@@ -36,7 +36,7 @@ If script execution is blocked, run it once with `powershell -ExecutionPolicy By
 | Services | Windows Update, BITS, Cryptographic Services, Windows Installer, Modules Installer, Update Orchestrator, Delivery Optimization, Medic, RPC and Event Log: missing, disabled or wrong start mode. |
 | Component store | `DISM /CheckHealth`, then `CBS.log` read line by line: corrupt or missing manifests, payloads, `.mum` and `.cat` files, `Store corruption, manifest missing for package` (`0x800F0831`), unfixed items from the last scan, and the build each damaged component belongs to. Packages stuck as install pending, uninstall pending or partially installed. |
 | Pending restart | CBS, Windows Update, pending file renames and `pending.xml`. |
-| Disk | Free space on the system drive, size of the download cache and of `DataStore.edb`. |
+| Disk and memory | Free space on the system drive, size of the download cache and of `DataStore.edb`, a page file that is turned off or tiny (`0x8007000E`, `0x800705AF`), and memory that is nearly exhausted. |
 | Policy and WSUS | WSUS server, blocked Microsoft Update, paused updates, Automatic Updates off, broken WSUS policy, and whether DISM can get repair files at all. |
 | Network | DNS and TCP to the update endpoints (or your WSUS server), the machine-wide WinHTTP proxy, update servers blocked in the `hosts` file, and TLS 1.2 or 1.3 switched off for WinHTTP or SCHANNEL. |
 | Services, deeper | Broken service registrations (wrong `ImagePath`, `ServiceDll` or account for Windows Update, BITS, Update Orchestrator, Cryptographic Services, Modules Installer) and disabled update scheduled tasks. |
@@ -72,6 +72,7 @@ Repairs come in three levels. `-Level Standard` is the default; Deep repairs onl
 | `PolicyReset` | Deep, manual | yes | Exports and clears local Windows Update policy. |
 | `ResetComponents` | Standard | yes | Stops services, renames `SoftwareDistribution` and `catroot2` (kept as backups), clears BITS, starts services. |
 | `FreeSpace` | Standard | no | Empties the update download cache and the Delivery Optimization cache. |
+| `PageFile` | Standard | yes | Turns automatic page file management back on (after a restart), so big updates, DISM and SFC do not run out of memory. |
 | `TxfReset` | Deep | no | Resets the NTFS transaction log at next boot (`0x80071A91`). |
 | `DismRestore` | Standard | no | `DISM /RestoreHealth`, from Windows Update or your `-Source`. |
 | `ManifestRepair` | Standard | no | Fixes broken manifests, payloads and package metadata. See below. |
@@ -206,7 +207,7 @@ Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
 ./tools/Build-ErrorCodeDoc.ps1   # after editing ErrorCodes.ps1 or ErrorNames.ps1
 ```
 
-The analyzers, planner, error catalog and parsers are pure functions with unit tests that run on any OS. CI also runs the real tool on disposable Windows Server 2025, Windows Server 2022 and Windows 11 Arm64 machines, on both PowerShell editions: a full diagnosis, a dry run of every repair (opt-in ones included), a real component reset followed by undo, a real Defender update repair, planted update blockers (a hijack and a firewall rule) repaired and undone, a log bundle, and a live download and unpack of the machine's own cumulative update from the Microsoft Update Catalog. A separate end-to-end job breaks a component manifest in WinSxS on purpose, blocks Windows Update as a repair source, and checks that `ManifestRepair` finds it in CBS.log and repairs it, that DISM can repair from the catalog download alone, and that `CatalogInstall` handles a real package.
+The analyzers, planner, error catalog and parsers are pure functions with unit tests that run on any OS. CI also runs the real tool on disposable Windows Server 2025, Windows Server 2022 and Windows 11 Arm64 machines, on both PowerShell editions: a full diagnosis, a dry run of every repair (opt-in ones included), a real component reset followed by undo, a real Defender update repair, a page file repair and undo, planted update blockers (a hijack and a firewall rule) repaired and undone, a log bundle, and a live download and unpack of the machine's own cumulative update from the Microsoft Update Catalog. A separate end-to-end job breaks a component manifest in WinSxS on purpose, blocks Windows Update as a repair source, and checks that `ManifestRepair` finds it in CBS.log and repairs it, that DISM can repair from the catalog download alone, and that `CatalogInstall` handles a real package.
 
 ## License
 

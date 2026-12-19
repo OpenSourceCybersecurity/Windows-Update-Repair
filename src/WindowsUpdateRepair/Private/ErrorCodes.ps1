@@ -31,9 +31,19 @@ $script:UFErrorCodes = @{
         Repairs = @('ResetComponents', 'ManifestRepair') }
     '0x8007000E' = @{ Name = 'E_OUTOFMEMORY'; Category = 'Resources'
         Meaning = 'Not enough memory or resources to finish.'
-        Cause = 'Low memory, a huge update datastore, or a long uptime with leaked resources.'
-        Repairs = @('ResetComponents')
+        Cause = 'The page file is off or tiny, low memory, a huge update datastore, or a long uptime with leaked resources.'
+        Repairs = @('PageFile', 'ResetComponents')
+        Advice = @('Restart the computer, close heavy applications and retry.', 'If the page file was turned off, turn automatic page file management back on and restart.') }
+    '0x80070008' = @{ Name = 'ERROR_NOT_ENOUGH_MEMORY'; Category = 'Resources'
+        Meaning = 'Not enough memory to finish the operation.'
+        Cause = 'The page file is off or tiny, or memory is exhausted by other programs.'
+        Repairs = @('PageFile')
         Advice = @('Restart the computer, close heavy applications and retry.') }
+    '0x800705AF' = @{ Name = 'ERROR_COMMITMENT_MINIMUM'; Category = 'Resources'
+        Meaning = 'The paging file is too small for this operation to finish.'
+        Cause = 'The page file is off, fixed at a small size, or on a nearly full drive.'
+        Repairs = @('PageFile', 'FreeSpace')
+        Advice = @('Let Windows manage the page file size, free space on the system drive and restart.') }
     '0x80070020' = @{ Name = 'ERROR_SHARING_VIOLATION'; Category = 'Interference'
         Meaning = 'A file is locked by another process.'
         Cause = 'Antivirus, backup or indexing software holding update files open.'
