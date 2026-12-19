@@ -184,7 +184,10 @@ function Select-UFCatalogUpdate {
     if ($Architecture -match '(?i)arm64') { $archWord = 'arm64' }
     $product = if ($Server) { '(?i)server operating system|Windows Server' } else { '(?i)Windows 11' }
     $notLcu = '(?i)Dynamic|Safe OS|SafeOS|Setup|\.NET|Hotpatch|Preview of Quality Rollup|Servicing Stack'
-    $mine = @($Rows | Where-Object { $_.Title -match $product -and $_.Title -match "(?i)\b$archWord\b|$archWord-based" -and $_.Title -notmatch $notLcu })
+    # Not \b: translated titles can glue the word to the one before it (Dutch "voorx64 gebaseerde systemen").
+    # x64 never matches arm64 titles and the reverse, so no left boundary is needed.
+    $archRe = "(?i)$archWord(?![0-9a-z])"
+    $mine = @($Rows | Where-Object { $_.Title -match $product -and $_.Title -match $archRe -and $_.Title -notmatch $notLcu })
     if ($DisplayVersion) {
         $ver = @($mine | Where-Object { $_.Title -match ("(?i)version {0}\b|\b{0}\b" -f [regex]::Escape($DisplayVersion)) })
         if ($ver) { $mine = $ver }

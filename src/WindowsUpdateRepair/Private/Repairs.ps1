@@ -171,9 +171,46 @@ function Stop-UFService {
             if (-not $s -or $s.Status -eq 'Stopped') { return }
             Start-Sleep -Milliseconds 500
         }
+        # Stuck in "stopping" (seen with CryptSvc right after a Defender update). The usual fix is
+        # taskkill /f /fi "services eq <name>"; do that only when the host process runs this service alone.
+        $stuckPid = Get-UFServiceSoleHostPid -Name $Name
+        if ($stuckPid) {
+            Write-UFLog -Level Warn -Message ("{0} is stuck stopping; ending its own host process ({1})." -f $Name, $stuckPid)
+            Stop-Process -Id $stuckPid -Force -ErrorAction SilentlyContinue
+            $deadline = (Get-Date).AddSeconds(20)
+            while ((Get-Date) -lt $deadline) {
+                $s = Get-Service -Name $Name -ErrorAction SilentlyContinue
+                if (-not $s -or $s.Status -eq 'Stopped') { return }
+                Start-Sleep -Milliseconds 500
+            }
+        }
         throw "Service $Name did not stop within $TimeoutSec seconds. Restart the computer and try again."
     }
     return $true
+}
+
+function Get-UFServiceSoleHostPid {
+    <#
+    .SYNOPSIS
+    The process id hosting a service, but only if no other running service shares that process.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Name)
+    try {
+        $w = Get-CimInstance -ClassName Win32_Service -Filter ("Name='{0}'" -f $Name) -ErrorAction Stop
+        if (-not $w -or [int] $w.ProcessId -le 0) { return $null }
+        $shared = @(Get-CimInstance -ClassName Win32_Service -Filter ("ProcessId={0}" -f [int] $w.ProcessId) -ErrorAction Stop)
+        if ($shared.Count -ne 1) {
+            Write-UFLog -Level Info -Message ("{0} shares its process with {1}; not ending it." -f $Name, (($shared | Where-Object Name -NE $Name | ForEach-Object Name) -join ', '))
+            return $null
+        }
+        $proc = Get-Process -Id ([int] $w.ProcessId) -ErrorAction Stop
+        if ($proc.ProcessName -ne 'svchost') { return $null }
+        return [int] $w.ProcessId
+    } catch {
+        Write-UFLog -Level Debug -Message ("Host process of {0}: {1}" -f $Name, $_.Exception.Message)
+        return $null
+    }
 }
 
 function Start-UFService {
@@ -185,19 +222,104 @@ function Start-UFService {
     if ($svc.Status -eq 'Running') { return }
     Invoke-UFStep -Description "start service $Name" -Action {
         # A service that was stopped a moment ago can refuse to start while it finishes stopping; retry briefly.
+        $resynced = $false
         for ($i = 1; $i -le 4; $i++) {
             try {
                 Start-Service -Name $Name -ErrorAction Stop -WarningAction SilentlyContinue
                 return
             } catch {
-                $why = $_.Exception.Message
-                if ($_.Exception.InnerException) { $why = '{0} ({1})' -f $why, $_.Exception.InnerException.Message }
-                if ($i -eq 4) { Write-UFLog -Level Warn -Message ("Could not start {0}: {1}" -f $Name, $why); return }
+                $why = Get-UFExceptionText -Exception $_.Exception
+                # 1058 "disabled" while the service is not set to Disabled: the SCM and the registry disagree (a
+                # start value written straight to the registry, by this tool before or by another one). Set the
+                # registry's value again through the SCM once, which makes them agree, then retry.
+                if (-not $resynced -and $why -match 'Win32 error 1058') {
+                    $resynced = $true
+                    $reg = Get-UFRegistryValue -Path ("HKLM:\SYSTEM\CurrentControlSet\Services\{0}" -f $Name) -Name 'Start'
+                    if ($null -ne $reg -and [int] $reg -ne 4) {
+                        Write-UFLog -Level Info -Message ("{0} reports disabled (1058) but is set to start value {1}; setting it again through the Service Control Manager." -f $Name, $reg)
+                        try { Set-UFServiceStartValue -Name $Name -Start ([int] $reg) -Confirm:$false; $i-- ; continue } catch { Write-UFLog -Level Debug -Message ("Resync of {0}: {1}" -f $Name, $_.Exception.Message) }
+                    }
+                }
+                if ($i -eq 4) {
+                    Write-UFLog -Level Warn -Message ("Could not start {0}: {1}{2}" -f $Name, $why, (Get-UFServiceStartError -Name $Name))
+                    return
+                }
                 Write-UFLog -Level Debug -Message ("Start {0}, attempt {1}: {2}" -f $Name, $i, $why)
                 Start-Sleep -Seconds (2 * $i)
             }
         }
     }
+}
+
+function ConvertTo-UFScStartMode {
+    <#
+    .SYNOPSIS
+    The sc.exe start= word for a registry Start value. Pure, so it is unit-tested.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [int] $Start)
+    switch ($Start) { 0 { 'boot' } 1 { 'system' } 2 { 'auto' } 3 { 'demand' } 4 { 'disabled' } default { throw "Unknown service start value $Start" } }
+}
+
+function Set-UFServiceStartValue {
+    <#
+    .SYNOPSIS
+    Sets a service's start type through the Service Control Manager (sc.exe config), so the running SCM and the
+    registry agree. Writing only the registry Start value left BITS refusing to start with error 1058 ("disabled")
+    on every CI machine while the SCM still reported it as automatic. Falls back to the registry where the SCM
+    refuses the change.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)] [string] $Name, [Parameter(Mandatory)] [int] $Start)
+    if (-not $PSCmdlet.ShouldProcess($Name, "Set start value $Start")) { return }
+    $mode = ConvertTo-UFScStartMode -Start $Start
+    $r = Invoke-UFNative -FilePath 'sc.exe' -ArgumentList @('config', $Name, 'start=', $mode) -TimeoutSec 30
+    if ($r.ExitCode -eq 0) { return }
+    Write-UFLog -Level Debug -Message ("sc config {0} start= {1} failed ({2}): {3}; writing the registry value instead" -f $Name, $mode, $r.ExitCode, ($r.Output + $r.Error).Trim())
+    Set-ItemProperty -LiteralPath ("HKLM:\SYSTEM\CurrentControlSet\Services\{0}" -f $Name) -Name 'Start' -Value $Start -Type DWord -ErrorAction Stop
+}
+
+function Get-UFExceptionText {
+    <#
+    .SYNOPSIS
+    Every distinct message in an exception chain, with the Win32 code where there is one. "Cannot start service
+    BITS" alone hides the reason, which sits two inner exceptions down. Pure, so it is unit-tested.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()] [System.Exception] $Exception)
+    $parts = New-Object System.Collections.ArrayList
+    $e = $Exception
+    $depth = 0
+    while ($e -and $depth -lt 6) {
+        $m = ([string] $e.Message).Trim()
+        if ($e -is [System.ComponentModel.Win32Exception]) { $m = '{0} (Win32 error {1})' -f $m, $e.NativeErrorCode }
+        if ($m -and -not ($parts | Where-Object { $_ -eq $m })) { [void] $parts.Add($m) }
+        $e = $e.InnerException
+        $depth++
+    }
+    ($parts -join ' -> ')
+}
+
+function Get-UFServiceStartError {
+    <#
+    .SYNOPSIS
+    After Start-Service failed for good: what sc.exe says when it starts the service, and the start type the
+    Service Control Manager has (which can differ from the registry until a restart).
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Name)
+    $out = ''
+    try {
+        $r = Invoke-UFNative -FilePath 'sc.exe' -ArgumentList @('start', $Name) -TimeoutSec 60
+        $text = (($r.Output + ' ' + $r.Error) -replace '\s+', ' ').Trim()
+        if ($text -match '(?i)FAILED\s+(\d+):\s*(.+)$') { $out += ('; sc start: error {0}: {1}' -f $Matches[1], $Matches[2].Trim()) }
+        elseif ($r.ExitCode -eq 0) { $out += '; sc start then started it' }
+        $q = Invoke-UFNative -FilePath 'sc.exe' -ArgumentList @('qc', $Name) -TimeoutSec 30
+        if ($q.Output -match '(?im)START_TYPE\s*:\s*\d+\s+(\S+)') { $out += ('; start type: {0}' -f $Matches[1]) }
+    } catch {
+        Write-UFLog -Level Debug -Message ("sc.exe diagnostics for {0}: {1}" -f $Name, $_.Exception.Message)
+    }
+    $out
 }
 
 function Get-UFBackupDir {
@@ -294,7 +416,7 @@ function Suspend-UFServiceStart {
         if ($null -eq $start -or $start -eq 4) { continue }
         Invoke-UFStep -Description "hold $n disabled during the reset" -Action {
             Add-UFChange -Type 'ServiceStart' -RepairId $RepairId -Data @{ Name = $n; Start = $start; DelayedAutostart = (Get-UFRegistryValue -Path $key -Name 'DelayedAutostart') }
-            Set-ItemProperty -LiteralPath $key -Name 'Start' -Value 4 -Type DWord -ErrorAction Stop
+            Set-UFServiceStartValue -Name $n -Start 4 -Confirm:$false
         }
         $saved += [pscustomobject]@{ Name = $n; Key = $key; Start = $start }
     }
@@ -306,7 +428,7 @@ function Resume-UFServiceStart {
     param([AllowEmptyCollection()] [object[]] $Saved = @())
     foreach ($s in $Saved) {
         Invoke-UFStep -Description ("restore {0} start value {1}" -f $s.Name, $s.Start) -Action {
-            try { Set-ItemProperty -LiteralPath $s.Key -Name 'Start' -Value ([int] $s.Start) -Type DWord -ErrorAction Stop }
+            try { Set-UFServiceStartValue -Name $s.Name -Start ([int] $s.Start) -Confirm:$false }
             catch { Write-UFLog -Level Error -Message ("Could not restore the start mode of {0}: {1}. Run Undo-WindowsUpdateRepair to fix it." -f $s.Name, $_.Exception.Message) }
         }
     }
@@ -501,7 +623,7 @@ function Repair-UFBitsQueue {
 function Repair-UFResetComponents {
     [CmdletBinding()]
     param([hashtable] $Context)
-    $core = @('wuauserv', 'BITS', 'CryptSvc')
+    $cryptStuck = $null
     # Helpers first, best effort: some builds refuse to stop them, and they don't own the folders we rename.
     foreach ($s in @('UsoSvc', 'DoSvc', 'msiserver')) {
         try { [void] (Stop-UFService -Name $s -TimeoutSec 30) } catch { Write-UFLog -Level Info -Message ("{0} did not stop; continuing." -f $s) }
@@ -510,15 +632,22 @@ function Repair-UFResetComponents {
     try {
         # Triggers restart Windows Update and BITS within seconds; hold them disabled until the folders are swapped.
         $held = @(Suspend-UFServiceStart -Name @('wuauserv', 'BITS') -RepairId 'ResetComponents')
-        foreach ($s in $core) { [void] (Stop-UFService -Name $s) }
+        foreach ($s in @('wuauserv', 'BITS')) { [void] (Stop-UFService -Name $s) }
+        # catroot2 belongs to CryptSvc alone. If it will not stop, still reset the update cache and say so.
+        try { [void] (Stop-UFService -Name 'CryptSvc') } catch { $cryptStuck = $_.Exception.Message }
         Rename-UFFolderAside -Path (Join-Path $env:windir 'SoftwareDistribution') -RepairId 'ResetComponents' -Services @('wuauserv', 'BITS', 'UsoSvc', 'DoSvc')
-        Rename-UFFolderAside -Path (Join-Path $env:windir 'System32\catroot2') -RepairId 'ResetComponents' -Services @('CryptSvc')
+        if (-not $cryptStuck) {
+            Rename-UFFolderAside -Path (Join-Path $env:windir 'System32\catroot2') -RepairId 'ResetComponents' -Services @('CryptSvc')
+        } else {
+            Write-UFLog -Level Warn -Message ("Left catroot2 in place: {0}" -f $cryptStuck)
+        }
         [void] (Repair-UFBitsQueue -Context $Context -LeaveStopped)
     } finally {
         Resume-UFServiceStart -Saved $held
         # Always bring services back, even if a step failed.
         foreach ($s in @('CryptSvc', 'BITS', 'wuauserv', 'UsoSvc', 'DoSvc')) { Start-UFService -Name $s }
     }
+    if ($cryptStuck) { return 'Update cache reset (old copy kept for undo). The catalog database (catroot2) was left as is because Cryptographic Services would not stop; restart and run ResetComponents again to reset it too.' }
     'Update cache and catalog database reset (old copies kept for undo).'
 }
 
@@ -733,11 +862,13 @@ function Invoke-UFUpdateScan {
     Runs a Windows Update Agent search. A successful search proves the agent, its services, the datastore and the connection to the update source all work.
     #>
     [CmdletBinding()]
-    param([string] $Criteria = 'IsInstalled=0 and IsHidden=0 and Type=''Software''')
+    param([string] $Criteria = 'IsInstalled=0 and IsHidden=0 and Type=''Software''', [switch] $WindowsUpdate)
     try {
         $session = New-Object -ComObject 'Microsoft.Update.Session'
         $session.ClientApplicationID = 'OS Windows Update Repair'
         $searcher = $session.CreateUpdateSearcher()
+        # 2 = ssWindowsUpdate: ask Microsoft directly instead of the configured WSUS server.
+        if ($WindowsUpdate) { $searcher.ServerSelection = 2 }
         $res = $searcher.Search($Criteria)
         $titles = @()
         foreach ($u in $res.Updates) { $titles += $u.Title }

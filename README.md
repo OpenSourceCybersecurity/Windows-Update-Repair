@@ -13,6 +13,12 @@ Project home: [opensourcecybersecurity.com](https://opensourcecybersecurity.com)
 From an elevated PowerShell on the broken machine:
 
 ```powershell
+# Which updates are missing, why is each one failing, fix that, install them, and show what is left.
+.\WindowsUpdateRepair.ps1 -Check
+
+# Same check without changing anything: the missing updates, why, and the plan.
+.\WindowsUpdateRepair.ps1 -Check -DryRun
+
 # Diagnose only (read-only). Prints findings, a verdict and the repair plan, and saves an HTML report.
 .\WindowsUpdateRepair.ps1
 
@@ -27,6 +33,37 @@ From an elevated PowerShell on the broken machine:
 ```
 
 If script execution is blocked, run it once with `powershell -ExecutionPolicy Bypass -File .\WindowsUpdateRepair.ps1`.
+
+## Check: missing updates and why they fail
+
+`-Check` starts from the updates instead of from the machine:
+
+1. **What is missing.** It asks the Windows Update Agent for every update that is not installed yet (drivers too with `-IncludeDrivers`). If that search itself fails, the search error is the first thing it fixes.
+2. **Why each one is not installed.** Each missing update is matched by KB (or title) against the install history. An update that keeps failing gets its last error code, how often it failed and what that code means. An update that never failed gets the reason it is waiting, taken from the diagnosis: a pending restart, paused updates, Automatic Updates turned off, a metered connection, a full disk, a broken service or a blocker. Failures from before the update last installed are ignored.
+3. **Repair based on why.** The codes of the failing updates go into the same planner as a normal diagnosis, so a manifest error (`0x800F081F`) leads to `ManifestRepair`, a corrupt store to `ResetComponents`, and so on. It asks once.
+4. **Install.** The missing updates are downloaded and installed through the Windows Update Agent, with a result per update.
+5. **Confirm.** It searches again and shows each update as installed, installed (restart needed), still failing with the new reason, or still missing, plus next steps for anything left (for example `-Fix -CatalogKB` for a cumulative update that still fails through Windows Update).
+
+```powershell
+.\WindowsUpdateRepair.ps1 -Check                  # full check, repair and install
+.\WindowsUpdateRepair.ps1 -Check -DryRun          # read-only
+.\WindowsUpdateRepair.ps1 -Check -NoInstall       # repair the causes, leave installing to Windows Update
+.\WindowsUpdateRepair.ps1 -Check -Level Deep -Yes # allow Deep repairs, no prompt
+.\WindowsUpdateRepair.ps1 -Check -BypassWsus      # WSUS client: get the updates from Microsoft instead
+```
+
+### WSUS clients
+
+Repairs work on a WSUS client without touching its WSUS settings: `ManifestRepair` and `CatalogInstall` download what they need straight from the Microsoft Update Catalog, and `-Source` takes an ISO. When the WSUS server is down, has not approved an update, or does not host it, `-BypassWsus` (with `-Check` or `-Install`) gets the updates from Microsoft instead:
+
+1. The WSUS settings it changes (`UseWUServer`, and `DoNotConnectToWindowsUpdateInternetLocations` if set) are written to `C:\ProgramData\WindowsUpdateRepair\wsus-bypass.json` first.
+2. WSUS is switched off and Windows Update restarted, only for the search and the install.
+3. The settings are put back, and Windows Update restarted, as soon as that finishes, even if it failed.
+4. If the run is killed, the next run of the tool (any `-Fix`, `-Check`, `-Install` or `-Undo`) switches WSUS back first, and the diagnosis warns about it. Domain Group Policy also puts the settings back at its next refresh.
+
+This installs what Microsoft offers, including updates your WSUS administrator has not approved. With `-DryRun` it only asks Microsoft, without changing any setting (a server that also blocks Windows Update by policy answers `0x8024002E` there).
+
+The HTML and JSON report (in `C:\ProgramData\WindowsUpdateRepair\reports\`) has a table of every missing update with its result and reason. The script exits with 1 if any update is still missing afterwards.
 
 ## What it checks
 
@@ -67,7 +104,7 @@ Repairs come in three levels. `-Level Standard` is the default; Deep repairs onl
 | `WinHttpProxy` | Deep | yes | Resets a stale machine-wide WinHTTP proxy. |
 | `ServiceSecurity` | Deep | yes | Resets BITS and Windows Update service permissions to the Windows defaults. |
 | `BitsQueue` | Safe | yes | Cancels BITS jobs and moves the BITS queue aside. |
-| `DefenderUpdate` | Safe | no | Clears Defender's cached dynamic signatures and updates through Defender's own client (`MpCmdRun`), falling back to the Microsoft Malware Protection Center. |
+| `DefenderUpdate` | Safe | no | Clears Defender's cached dynamic signatures and updates through Defender's own client (`MpCmdRun`), falling back to the Microsoft Malware Protection Center and then Microsoft Update, and waits for an update that is already running. Failures name the HRESULT, not just MpCmdRun's exit code 2. |
 | `WsusIdentity` | Standard, manual | yes | Resets `SusClientId` for cloned machines sharing one WSUS identity. |
 | `PolicyReset` | Deep, manual | yes | Exports and clears local Windows Update policy. |
 | `ResetComponents` | Standard | yes | Stops services, renames `SoftwareDistribution` and `catroot2` (kept as backups), clears BITS, starts services. |
@@ -149,6 +186,9 @@ Each run lives in `C:\ProgramData\WindowsUpdateRepair\runs\<run id>\` with the l
 # Install one update through the Windows Update Agent with per-update results.
 .\WindowsUpdateRepair.ps1 -Install -KB KB5048685
 
+# Same on a WSUS client, from Microsoft instead of WSUS (WSUS is switched back afterwards).
+.\WindowsUpdateRepair.ps1 -Install -KB KB5048685 -BypassWsus
+
 # Diagnose a fleet over PowerShell remoting: one summary row per machine, plus CSV and per-machine JSON.
 .\WindowsUpdateRepair.ps1 -ComputerName (Get-Content .\servers.txt)
 
@@ -170,6 +210,7 @@ Fleet mode sends the module code with each call, so nothing needs installing on 
 Import-Module .\src\WindowsUpdateRepair\WindowsUpdateRepair.psd1
 Test-WindowsUpdateHealth | Select-Object Verdict -ExpandProperty Findings
 Repair-WindowsUpdate -DryRun
+Invoke-WindowsUpdateCheck -DryRun | Select-Object -ExpandProperty Updates
 Undo-WindowsUpdateRepair -List
 Get-WindowsUpdateErrorInfo 0x80073712
 ```
@@ -178,6 +219,7 @@ Get-WindowsUpdateErrorInfo 0x80073712
 |---|---|
 | `Test-WindowsUpdateHealth` | Read-only diagnosis; returns findings, verdict and raw facts. |
 | `Repair-WindowsUpdate` | Diagnose, plan, repair, verify, report. Supports `-WhatIf`/`-DryRun` and `-Confirm`. |
+| `Invoke-WindowsUpdateCheck` | List missing updates, find why each fails, repair that, install, and confirm what is left. |
 | `Undo-WindowsUpdateRepair` | Reverse a run's recorded changes. |
 | `Get-WindowsUpdateErrorInfo` | Decode any error code. |
 | `Get-WindowsUpdateRepairCatalog` | List repairs. |
@@ -207,7 +249,7 @@ Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
 ./tools/Build-ErrorCodeDoc.ps1   # after editing ErrorCodes.ps1 or ErrorNames.ps1
 ```
 
-The analyzers, planner, error catalog and parsers are pure functions with unit tests that run on any OS. CI also runs the real tool on disposable Windows Server 2025, Windows Server 2022 and Windows 11 Arm64 machines, on both PowerShell editions: a full diagnosis, a dry run of every repair (opt-in ones included), a real component reset followed by undo, a real Defender update repair, a page file repair and undo, planted update blockers (a hijack and a firewall rule) repaired and undone, a log bundle, and a live download and unpack of the machine's own cumulative update from the Microsoft Update Catalog. A separate end-to-end job breaks a component manifest in WinSxS on purpose, blocks Windows Update as a repair source, and checks that `ManifestRepair` finds it in CBS.log and repairs it, that DISM can repair from the catalog download alone, and that `CatalogInstall` handles a real package.
+The analyzers, planner, error catalog and parsers are pure functions with unit tests that run on any OS. CI also runs the real tool on disposable Windows Server 2025, Windows Server 2022 and Windows 11 Arm64 machines, on both PowerShell editions: a full diagnosis, a missing-update check (read-only and with repairs), a dry run of every repair (opt-in ones included), a real component reset followed by undo, a real Defender update repair, a page file repair and undo, planted update blockers (a hijack and a firewall rule) repaired and undone, a log bundle, and a live download and unpack of the machine's own cumulative update from the Microsoft Update Catalog. A separate end-to-end job breaks a component manifest in WinSxS on purpose, blocks Windows Update as a repair source, and checks that `ManifestRepair` finds it in CBS.log and repairs it, that DISM can repair from the catalog download alone, and that `CatalogInstall` handles a real package.
 
 ## License
 

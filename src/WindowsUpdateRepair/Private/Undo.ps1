@@ -57,7 +57,7 @@ function Invoke-UFWithServicesHeld {
             $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$n"
             $start = Get-UFRegistryValue -Path $key -Name 'Start'
             if ($null -ne $start -and $start -ne 4 -and -not $script:UFDryRun) {
-                Set-ItemProperty -LiteralPath $key -Name 'Start' -Value 4 -Type DWord -ErrorAction SilentlyContinue
+                try { Set-UFServiceStartValue -Name $n -Start 4 -Confirm:$false } catch { Write-UFLog -Level Debug -Message ("Hold {0}: {1}" -f $n, $_.Exception.Message) }
                 $saved += [pscustomobject]@{ Name = $n; Key = $key; Start = $start }
             }
             try { [void] (Stop-UFService -Name $n) } catch { Write-UFLog -Level Info -Message "$n did not stop; continuing." }
@@ -95,9 +95,20 @@ function Invoke-UFUndoChange {
             Invoke-UFWithServicesHeld -Name $svcs -Action {
                 Invoke-UFStep -Description ("move files from {0} back to {1}" -f $Change.Backup, $Change.Original) -Action {
                     if (-not (Test-Path -LiteralPath $Change.Original)) { New-Item -ItemType Directory -Path $Change.Original -Force | Out-Null }
+                    # Whatever was created since the reset goes to the run backup, so the folder ends up exactly as it
+                    # was: an old BITS (ESE) database next to newer log files can keep BITS from starting.
+                    $current = @(Get-ChildItem -LiteralPath $Change.Original -Force -ErrorAction SilentlyContinue)
+                    if ($current) {
+                        $replaced = '{0}.replaced-{1}' -f $Change.Backup, (Get-Date).ToString('yyyyMMddHHmmss')
+                        New-Item -ItemType Directory -Path $replaced -Force | Out-Null
+                        foreach ($c in $current) {
+                            try { Invoke-UFRetry -Services $svcs -Action { Move-Item -LiteralPath $c.FullName -Destination $replaced -Force -ErrorAction Stop } }
+                            catch { Write-UFLog -Level Debug -Message ("Left {0} in place: {1}" -f $c.FullName, $_.Exception.Message) }
+                        }
+                    }
                     foreach ($item in @(Get-ChildItem -LiteralPath $Change.Backup -Force)) {
                         $target = Join-Path $Change.Original $item.Name
-                        # Services may have recreated an item since the reset; keep the new one aside, restore the old one.
+                        # A new item that could not be moved away above: keep it aside here, restore the old one.
                         if (Test-Path -LiteralPath $target) { Rename-Item -LiteralPath $target -NewName ("{0}.undo-{1}" -f $item.Name, (Get-Date).ToString('yyyyMMddHHmmss')) -ErrorAction Stop }
                         Invoke-UFRetry -Services $svcs -Action { Move-Item -LiteralPath $item.FullName -Destination $Change.Original -Force -ErrorAction Stop }
                     }
@@ -108,7 +119,7 @@ function Invoke-UFUndoChange {
         'ServiceStart' {
             $key = "HKLM:\SYSTEM\CurrentControlSet\Services\{0}" -f $Change.Name
             Invoke-UFStep -Description ("restore {0} start value {1}" -f $Change.Name, $Change.Start) -Action {
-                if ($null -ne $Change.Start) { Set-ItemProperty -LiteralPath $key -Name 'Start' -Value ([int] $Change.Start) -Type DWord -ErrorAction Stop }
+                if ($null -ne $Change.Start) { Set-UFServiceStartValue -Name $Change.Name -Start ([int] $Change.Start) -Confirm:$false }
                 if ($null -ne $Change.DelayedAutostart) { Set-ItemProperty -LiteralPath $key -Name 'DelayedAutostart' -Value ([int] $Change.DelayedAutostart) -Type DWord -ErrorAction Stop }
                 else { Remove-ItemProperty -LiteralPath $key -Name 'DelayedAutostart' -ErrorAction SilentlyContinue }
             }
@@ -156,14 +167,15 @@ function Invoke-UFUndoChange {
             return "Disabled $($Change.Path)$($Change.Name) again."
         }
         'CertAdded' {
-            $n = 0
+            # The step action runs in its own scope; count through a shared table.
+            $removed = @{ N = 0 }
             Invoke-UFStep -Description ("remove {0} root certificate(s) the repair added" -f @($Change.Thumbprints).Count) -Action {
                 foreach ($t in @($Change.Thumbprints)) {
                     $c = Join-Path $Change.Store $t
-                    if (Test-Path -LiteralPath $c) { Remove-Item -LiteralPath $c -Force -ErrorAction Stop; $n++ }
+                    if (Test-Path -LiteralPath $c) { Remove-Item -LiteralPath $c -Force -ErrorAction Stop; $removed.N = $removed.N + 1 }
                 }
             }
-            return "Removed $n added root certificate(s)."
+            return ('Removed {0} added root certificate(s).' -f $removed.N)
         }
         'UpdateHidden' {
             Invoke-UFStep -Description ("unhide update {0}" -f $Change.Title) -Action {

@@ -259,19 +259,22 @@ function Repair-UFUpdateTasks {
     param([hashtable] $Context)
     $tasks = @(Get-UFUpdateTaskState | Where-Object { $_.State -eq 'Disabled' -and ($script:UFKeyUpdateTasks -contains ($_.Path + $_.Name)) })
     if (-not $tasks) { return 'Update scan tasks are enabled.' }
-    $ok = 0
+    # The step action runs in its own scope, so count through a shared table, not "$ok++".
+    $done = @{ N = 0 }
     foreach ($t in $tasks) {
         Invoke-UFStep -Description ("enable task {0}{1}" -f $t.Path, $t.Name) -Action {
             try {
                 Enable-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction Stop | Out-Null
                 Add-UFChange -Type 'TaskEnabled' -RepairId 'UpdateTasks' -Data @{ Path = $t.Path; Name = $t.Name }
-                $ok++
+                $done.N = $done.N + 1
             } catch {
                 Write-UFLog -Level Warn -Message ("Could not enable {0}{1}: {2} (some update tasks only accept changes from SYSTEM)." -f $t.Path, $t.Name, $_.Exception.Message)
             }
         }
     }
-    ('Re-enabled {0} of {1} update task(s).' -f $ok, $tasks.Count)
+    if ($script:UFDryRun) { return ('Would re-enable {0} update task(s).' -f $tasks.Count) }
+    if ($done.N -eq 0) { throw ('Could not re-enable the {0} disabled update task(s); see the log.' -f $tasks.Count) }
+    ('Re-enabled {0} of {1} update task(s).' -f $done.N, $tasks.Count)
 }
 
 function Repair-UFServiceRegistry {

@@ -154,6 +154,11 @@ function Test-UFPolicyFacts {
     [CmdletBinding()]
     param([AllowNull()] $Policy)
     if (-not $Policy) { return }
+    if ($Policy.PSObject.Properties['WsusBypassPending'] -and $Policy.WsusBypassPending) {
+        New-UFFinding -Id 'POLICY-WSUS-BYPASSED' -Severity Warning -Category 'Policy' -Title 'WSUS is still bypassed by an interrupted run of this tool' `
+            -Detail 'A run with -BypassWsus did not finish, so this machine gets updates from Microsoft instead of its WSUS server.' `
+            -Advice @('Run the tool with -Fix, -Check, -Install or -Undo: each one switches WSUS back first. Or run gpupdate /force.')
+    }
     if ($Policy.UsesWsus) {
         New-UFFinding -Id 'POLICY-WSUS' -Severity Info -Category 'Policy' -Title ("Managed by WSUS: {0}" -f $Policy.WUServer) `
             -Detail 'Updates come from the WSUS server. They must be approved there before this machine can install them.'

@@ -17,6 +17,7 @@
         'Install-PendingWindowsUpdate'
         'Invoke-WindowsUpdateFleet'
         'Export-WindowsUpdateLogBundle'
+        'Invoke-WindowsUpdateCheck'
     )
     CmdletsToExport      = @()
     VariablesToExport    = @()

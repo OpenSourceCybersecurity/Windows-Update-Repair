@@ -69,6 +69,19 @@ function Get-UFServiceState {
     }
 }
 
+function Get-UFPendingRenameCount {
+    <#
+    .SYNOPSIS
+    How many files PendingFileRenameOperations moves or deletes. Entries are pairs (source, then destination,
+    which is empty for a delete), and a trailing empty destination can be dropped when read. Pure.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()] [AllowEmptyCollection()] [string[]] $Value)
+    $v = @($Value)
+    if (-not $v.Count) { return 0 }
+    [int] [math]::Ceiling($v.Count / 2)
+}
+
 function Get-UFPendingReboot {
     [CmdletBinding()]
     param()
@@ -77,7 +90,7 @@ function Get-UFPendingReboot {
     if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\PackagesPending') { [void] $reasons.Add('Component Based Servicing: PackagesPending') }
     if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { [void] $reasons.Add('Windows Update: RebootRequired') }
     $pfro = Get-UFRegistryValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name 'PendingFileRenameOperations'
-    if ($pfro) { [void] $reasons.Add(('Pending file rename operations ({0} entries)' -f (@($pfro | Where-Object { $_ }).Count / 2))) }
+    if ($pfro) { [void] $reasons.Add(('Pending file rename operations ({0} file(s))' -f (Get-UFPendingRenameCount -Value $pfro))) }
     $pendingXml = Join-Path $env:windir 'WinSxS\pending.xml'
     $pendingXmlExists = Test-Path -LiteralPath $pendingXml
     if ($pendingXmlExists) { [void] $reasons.Add('WinSxS\pending.xml exists (servicing operations queued for next boot)') }
@@ -219,6 +232,7 @@ function Get-UFPolicyState {
         PauseUpdatesExpiry       = Get-UFRegistryValue -Path 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -Name 'PauseUpdatesExpiryTime'
     }
     $state.UsesWsus = ($state.UseWUServer -eq 1 -and [bool] $state.WUServer)
+    $state.WsusBypassPending = [bool] (Test-UFWsusBypassPending)
     [pscustomobject]$state
 }
 

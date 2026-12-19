@@ -4,7 +4,7 @@
 BeforeAll {
     $root = Join-Path (Split-Path -Parent $PSScriptRoot) 'src/WindowsUpdateRepair'
     $script:UFVersion = 'test'
-    foreach ($f in 'Core', 'Platform', 'ErrorCodes', 'ErrorNames', 'Probes', 'Cbs', 'Source', 'Analyzers', 'Repairs', 'AdvancedRepairs', 'Blockers', 'Lifecycle', 'SecureBoot', 'Defender', 'Resources', 'LogBundle', 'Undo', 'Report') {
+    foreach ($f in 'Core', 'Platform', 'ErrorCodes', 'ErrorNames', 'Probes', 'Cbs', 'Source', 'Analyzers', 'Repairs', 'AdvancedRepairs', 'Blockers', 'Lifecycle', 'SecureBoot', 'Defender', 'Resources', 'Check', 'Wsus', 'LogBundle', 'Undo', 'Report') {
         . (Join-Path $root "Private/$f.ps1")
     }
     . (Join-Path $root 'Public/Public.ps1')
@@ -553,6 +553,16 @@ Describe 'Repair sources' {
         (Select-UFCatalogUpdate -Rows $rows -Architecture 'ARM64' -Server).UpdateId | Should -Be 'a'
         Select-UFCatalogUpdate -Rows $rows -Architecture 'AMD64' | Should -BeNullOrEmpty
     }
+    It 'still finds the update when the catalog answers in Dutch and glues the architecture to a word' {
+        # Exact title the Server 2025 runner got from the catalog in December 2026 ("voorx64").
+        $rows = @(
+            [pscustomobject]@{ UpdateId = 'n'; Title = '2026-12- Cumulatieve update voor op Microsoft server operating system version 24H2 voorx64 gebaseerde systemen (KB5143580) (26100.34034)' }
+            [pscustomobject]@{ UpdateId = 'r'; Title = '2026-12- Cumulatieve update voor op Microsoft server operating system version 24H2 voorarm64 gebaseerde systemen (KB5143580) (26100.34034)' }
+        )
+        (Select-UFCatalogUpdate -Rows $rows -Architecture 'AMD64' -Server -DisplayVersion '24H2').UpdateId | Should -Be 'n'
+        (Select-UFCatalogUpdate -Rows $rows -Architecture 'ARM64' -Server).UpdateId | Should -Be 'r'
+        Select-UFCatalogUpdate -Rows $rows -Architecture 'AMD64' | Should -BeNullOrEmpty
+    }
     It 'prefers the catalog row for the installed version when one KB serves two' {
         $rows = @(
             [pscustomobject]@{ UpdateId = 'a'; Title = '2026-12 Cumulative Update for Windows 11, version 25H2 for x64-based Systems (KB5135566)' }
@@ -657,6 +667,76 @@ Describe 'Full error coverage' {
     }
 }
 
+Describe 'Service start values' {
+    It 'maps registry start values to sc.exe words' {
+        @(0..4 | ForEach-Object { ConvertTo-UFScStartMode -Start $_ }) | Should -Be @('boot', 'system', 'auto', 'demand', 'disabled')
+        { ConvertTo-UFScStartMode -Start 7 } | Should -Throw
+    }
+}
+
+Describe 'Error text from exception chains' {
+    It 'keeps every distinct message and the Win32 code' {
+        $w = New-Object System.ComponentModel.Win32Exception 1058
+        $inner = New-Object System.InvalidOperationException ("Cannot start service BITS on computer '.'."), $w
+        $outer = New-Object System.Exception ("Service 'BITS' cannot be started."), $inner
+        $t = Get-UFExceptionText -Exception $outer
+        $t | Should -Match "^Service 'BITS' cannot be started\. -> Cannot start service BITS"
+        $t | Should -Match 'Win32 error 1058'
+        Get-UFExceptionText -Exception $null | Should -Be ''
+    }
+}
+
+Describe 'WSUS bypass' {
+    It 'switches off WSUS, and the Internet block that comes with it, only on a WSUS client' {
+        Get-UFWsusBypassPlan -Policy ([pscustomobject]@{ UseWUServer = $null; DoNotConnectToWU = 1 }) | Should -BeNullOrEmpty
+        Get-UFWsusBypassPlan -Policy ([pscustomobject]@{ UseWUServer = 0; DoNotConnectToWU = $null }) | Should -BeNullOrEmpty
+        $p = @(Get-UFWsusBypassPlan -Policy ([pscustomobject]@{ UseWUServer = 1; WUServer = 'http://wsus:8530'; DoNotConnectToWU = $null }))
+        $p.Count | Should -Be 1
+        $p[0].Name | Should -Be 'UseWUServer'
+        $p[0].Key | Should -Be 'AU'
+        $p[0].Current | Should -Be 1
+        $p[0].Bypass | Should -Be 0
+        $p = @(Get-UFWsusBypassPlan -Policy ([pscustomobject]@{ UseWUServer = 1; WUServer = 'http://wsus:8530'; DoNotConnectToWU = 1 }))
+        @($p.Name) | Should -Be @('UseWUServer', 'DoNotConnectToWindowsUpdateInternetLocations')
+    }
+    It 'switches WSUS back when the action fails, and bypasses only once when nested' {
+        $fake = @{ Enabled = 0; Restored = 0; ActiveInside = $null }
+        # No param block: the stubs take -Confirm:$false and -State into $args.
+        function Enable-UFWsusBypass { $fake.Enabled++; [pscustomobject]@{ Values = @() } }
+        function Restore-UFWsusBypass { $fake.Restored++ }
+        { Invoke-UFWithWsusBypass -Bypass -Action { $fake.ActiveInside = $script:UFWsusBypassActive; throw 'install failed' } } | Should -Throw
+        $fake.Enabled | Should -Be 1
+        $fake.Restored | Should -Be 1
+        $fake.ActiveInside | Should -Be $true
+        $script:UFWsusBypassActive | Should -Be $false
+        $out = Invoke-UFWithWsusBypass -Bypass -Action { Invoke-UFWithWsusBypass -Bypass -Action { 'inner' } }
+        $out | Should -Be 'inner'
+        $fake.Enabled | Should -Be 2
+        $fake.Restored | Should -Be 2
+        Invoke-UFWithWsusBypass -Action { 'plain' } | Should -Be 'plain'
+        $fake.Enabled | Should -Be 2
+    }
+}
+
+Describe 'Defender update failures' {
+    It 'reads the HRESULT from MpCmdRun output, whose exit code is only 2' {
+        $out = "Signature update started . . .`r`nService Version: 4.18.26110.10`r`nERROR: Signature Update failed with hr: 0x80070652"
+        Get-UFMpUpdateCode -Text $out | Should -Be '0x80070652'
+        Get-UFMpUpdateCode -Text 'Update failed: 0x8024402c' | Should -Be '0x8024402C'
+        Get-UFMpUpdateCode -Text 'failed with -2147023278' | Should -Be '0x80070652'
+        Get-UFMpUpdateCode -Text 'Signature update started . . .' | Should -BeNullOrEmpty
+        Get-UFMpUpdateCode -Text $null | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Pending restart details' {
+    It 'counts files in PendingFileRenameOperations, not half entries' {
+        Get-UFPendingRenameCount -Value @('\??\C:\a.tmp') | Should -Be 1
+        Get-UFPendingRenameCount -Value @('\??\C:\a.tmp', '', '\??\C:\b.tmp', '!\??\C:\c.tmp') | Should -Be 2
+        Get-UFPendingRenameCount -Value @() | Should -Be 0
+    }
+}
+
 Describe 'Static checks over the source' {
     BeforeAll {
         $repo = Split-Path -Parent $PSScriptRoot
@@ -694,6 +774,27 @@ Describe 'Static checks over the source' {
                     foreach ($el in @($c.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] })) {
                         $m = @(@($script:Defs[$n]) + $script:CommonParams | Where-Object { $_ -like ($el.ParameterName + '*') })
                         if ($m.Count -eq 0 -or ($m.Count -gt 1 -and $m -notcontains $el.ParameterName)) { '{0}:{1} {2} -{3}' -f $p[0], $el.Extent.StartLineNumber, $n, $el.ParameterName }
+                    }
+                }
+            })
+        $bad | Should -BeNullOrEmpty
+    }
+    It 'never counts into an outer variable from a step action, which runs in its own scope' {
+        # "$ok++" inside Invoke-UFStep -Action { } changes a copy, so "Re-enabled 0 of 1" was printed after a success.
+        $bad = @(foreach ($p in $script:Parsed) {
+                foreach ($c in $p[1].FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] -and $args[0].GetCommandName() -eq 'Invoke-UFStep' }, $true)) {
+                    foreach ($sb in @($c.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.ScriptBlockExpressionAst] })) {
+                        $local = @($sb.FindAll({ $args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] -and $args[0].Operator -eq 'Equals' -and $args[0].Left -is [System.Management.Automation.Language.VariableExpressionAst] }, $true) |
+                                ForEach-Object { $_.Left.VariablePath.UserPath })
+                        $changes = @($sb.FindAll({
+                                    $n = $args[0]
+                                    ($n -is [System.Management.Automation.Language.UnaryExpressionAst] -and $n.TokenKind -match 'PlusPlus|MinusMinus' -and $n.Child -is [System.Management.Automation.Language.VariableExpressionAst]) -or
+                                    ($n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Operator -ne 'Equals' -and $n.Left -is [System.Management.Automation.Language.VariableExpressionAst])
+                                }, $true))
+                        foreach ($ch in $changes) {
+                            $v = if ($ch -is [System.Management.Automation.Language.UnaryExpressionAst]) { $ch.Child } else { $ch.Left }
+                            if ($v.VariablePath.IsUnqualified -and $local -notcontains $v.VariablePath.UserPath) { '{0}:{1} {2}' -f $p[0], $ch.Extent.StartLineNumber, $ch.Extent.Text }
+                        }
                     }
                 }
             })
@@ -994,5 +1095,101 @@ Describe 'Undo after a partial failure' {
         } finally {
             Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
         }
+    }
+}
+
+Describe 'Check: missing updates and why they are not installing' {
+    BeforeAll {
+        function New-Missing { param([string] $Title, [string] $Kb, [bool] $Downloaded = $false) [pscustomobject]@{ Title = $Title; Kb = $Kb; UpdateId = [guid]::NewGuid().ToString(); Classification = 'Security Updates'; Severity = 'Critical'; SizeMB = 900; Downloaded = $Downloaded; Driver = $false; Released = (Get-Date).AddDays(-5) } }
+        function New-Hist { param([string] $Title, [string] $Kb, [string] $Result, [int] $DaysAgo, [string] $Code = '0x800F0922') [pscustomobject]@{ Date = (Get-Date).AddDays(-$DaysAgo); Title = $Title; Operation = 'Install'; Result = $Result; HResult = $Code; Kb = $Kb } }
+        $script:Cu = '2026-12 Cumulative Update for Windows 11, version 25H2 for x64-based Systems (KB5143579)'
+        $script:Net = '2026-12 Cumulative Update for .NET Framework 3.5 and 4.8.1 for Windows 11, version 25H2 for x64 (KB5070001)'
+        $script:Drv = 'Realtek Semiconductor Corp. - Extension - 10.0.26100.1'
+    }
+    It 'explains a missing update that keeps failing with its last code' {
+        $h = [pscustomobject]@{ Available = $true; Items = @((New-Hist $script:Cu 'KB5143579' 'Failed' 1), (New-Hist $script:Cu 'KB5143579' 'Failed' 3 '0x800F081F')) }
+        $c = @(Resolve-UFMissingUpdateCause -Missing @(New-Missing $script:Cu 'KB5143579') -History $h)
+        $c[0].Status | Should -Be 'Failing'
+        $c[0].Failures | Should -Be 2
+        $c[0].LastCode | Should -Be '0x800F0922'
+        $c[0].Why | Should -Match '^0x800F0922'
+        $c[0].Repairs | Should -Not -BeNullOrEmpty
+    }
+    It 'ignores failures from before the last success' {
+        $h = [pscustomobject]@{ Available = $true; Items = @((New-Hist $script:Cu 'KB5143579' 'Failed' 9), (New-Hist $script:Cu 'KB5143579' 'Succeeded' 5 '0x00000000')) }
+        (Resolve-UFMissingUpdateCause -Missing @(New-Missing $script:Cu 'KB5143579') -History $h).Status | Should -Be 'NotTried'
+    }
+    It 'names what holds back an update that has not failed' {
+        $f = @(New-UFFinding -Id 'POLICY-PAUSED' -Severity Warning -Category 'Policy' -Title 'Paused')
+        $c = Resolve-UFMissingUpdateCause -Missing @(New-Missing $script:Net 'KB5070001') -History $null -Findings $f
+        $c.Status | Should -Be 'NotTried'
+        $c.Why | Should -Match 'paused'
+        $pending = @(New-UFFinding -Id 'REBOOT-PENDING' -Severity Warning -Category 'Reboot' -Title 'Restart'), $f[0]
+        (Resolve-UFMissingUpdateCause -Missing @(New-Missing $script:Net 'KB5070001' $true) -Findings $pending).Why | Should -Match 'restart is pending'
+    }
+    It 'matches updates without a KB by title' {
+        $h = [pscustomobject]@{ Available = $true; Items = @(New-Hist $script:Drv $null 'Failed' 2 '0x80070103') }
+        (Resolve-UFMissingUpdateCause -Missing @(New-Missing $script:Drv $null) -History $h).Status | Should -Be 'Failing'
+    }
+    It 'turns a failed search into a critical finding with repairs' {
+        $f = Get-UFCheckFindings -Missing ([pscustomobject]@{ Ok = $false; Code = '0x8024402C'; Error = 'proxy'; Updates = @() })
+        $f.Id | Should -Be 'CHECK-SCAN-FAILED'
+        $f.Severity | Should -Be 'Critical'
+        $f.Recommends | Should -Not -BeNullOrEmpty
+    }
+    It 'turns each failing missing update into a finding the planner uses' {
+        $h = [pscustomobject]@{ Available = $true; Items = @(New-Hist $script:Cu 'KB5143579' 'Failed' 1 '0x800F081F') }
+        $causes = @(Resolve-UFMissingUpdateCause -Missing @(New-Missing $script:Cu 'KB5143579') -History $h)
+        $f = @(Get-UFCheckFindings -Missing ([pscustomobject]@{ Ok = $true; Updates = @() }) -Causes $causes)
+        $f[0].Id | Should -Be 'MISSING-KB5143579'
+        (Get-UFRepairPlan -Findings $f).Selected.Id | Should -Contain 'ManifestRepair'
+    }
+    It 'reports each update as installed, restart needed, still failing or still missing' {
+        $before = @(
+            [pscustomobject]@{ Title = $script:Cu; Kb = 'KB5143579'; Status = 'Failing'; Why = 'x' }
+            [pscustomobject]@{ Title = $script:Net; Kb = 'KB5070001'; Status = 'NotTried'; Why = 'y' }
+            [pscustomobject]@{ Title = $script:Drv; Kb = $null; Status = 'Failing'; Why = 'z' }
+            [pscustomobject]@{ Title = 'Some other update (KB5000001)'; Kb = 'KB5000001'; Status = 'NotTried'; Why = 'w' }
+        )
+        $installs = @(
+            [pscustomobject]@{ Title = $script:Cu; Result = 'Succeeded'; HResult = '0x00000000'; RebootRequired = $true }
+            [pscustomobject]@{ Title = $script:Net; Result = 'Succeeded'; HResult = '0x00000000'; RebootRequired = $false }
+            [pscustomobject]@{ Title = $script:Drv; Result = 'Failed'; HResult = '0x80070103'; RebootRequired = $false }
+        )
+        $after = [pscustomobject]@{ Ok = $true; Updates = @([pscustomobject]@{ Title = $script:Drv; Kb = $null }, [pscustomobject]@{ Title = 'Some other update (KB5000001)'; Kb = 'KB5000001' }) }
+        $o = @(Merge-UFCheckOutcome -Before $before -Installs $installs -After $after)
+        ($o | Where-Object Kb -EQ 'KB5143579').Outcome | Should -Be 'InstalledRestart'
+        ($o | Where-Object Kb -EQ 'KB5070001').Outcome | Should -Be 'Installed'
+        ($o | Where-Object Title -EQ $script:Drv).Outcome | Should -Be 'StillFailing'
+        ($o | Where-Object Title -EQ $script:Drv).Why | Should -Match '^0x80070103'
+        ($o | Where-Object Kb -EQ 'KB5000001').Outcome | Should -Be 'StillMissing'
+        $o.Count | Should -Be 4
+    }
+    It 'reports updates the first search could not list, once the repairs fixed the search' {
+        $installs = @(
+            [pscustomobject]@{ Title = $script:Cu; Result = 'Succeeded'; HResult = '0x00000000'; RebootRequired = $true }
+            [pscustomobject]@{ Title = $script:Net; Result = 'Failed'; HResult = '0x80070643'; RebootRequired = $false }
+        )
+        $after = [pscustomobject]@{ Ok = $true; Updates = @(
+                [pscustomobject]@{ Title = $script:Net; Kb = 'KB5070001' }
+                [pscustomobject]@{ Title = 'Next update (KB5000002)'; Kb = 'KB5000002' }) }
+        $o = @(Merge-UFCheckOutcome -Before @() -Installs $installs -After $after)
+        $o.Count | Should -Be 3
+        ($o | Where-Object Kb -EQ 'KB5143579').Outcome | Should -Be 'InstalledRestart'
+        ($o | Where-Object Kb -EQ 'KB5070001').Outcome | Should -Be 'StillFailing'
+        ($o | Where-Object Kb -EQ 'KB5070001').Why | Should -Match '^0x80070643'
+        ($o | Where-Object Kb -EQ 'KB5000002').Outcome | Should -Be 'StillMissing'
+        @($o | ForEach-Object Before | Select-Object -Unique) | Should -Be @('Unknown')
+    }
+    It 'suggests the catalog for a cumulative update and hiding for a driver that are still failing' {
+        $o = @(
+            [pscustomobject]@{ Title = $script:Cu; Kb = 'KB5143579'; Outcome = 'StillFailing' }
+            [pscustomobject]@{ Title = $script:Drv; Kb = $null; Outcome = 'StillFailing' }
+        )
+        $n = @(Get-UFCheckNextSteps -Outcome $o)
+        ($n -join ' ') | Should -Match '-CatalogKB KB5143579'
+        ($n -join ' ') | Should -Match '-HideKB'
+        ($n -join ' ') | Should -Match '-Level Deep'
+        Get-UFCheckNextSteps -Outcome @([pscustomobject]@{ Title = 'x'; Kb = 'KB1'; Outcome = 'Installed' }) | Should -BeNullOrEmpty
     }
 }

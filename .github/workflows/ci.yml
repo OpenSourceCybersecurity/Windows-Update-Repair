@@ -56,7 +56,7 @@ jobs:
   windows-smoke:
     name: Real run on ${{ matrix.os }} (${{ matrix.shell }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 50
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -122,6 +122,19 @@ jobs:
           $bad = @($j.Repairs | Where-Object { $_.Status -notin 'DryRun' })
           if ($bad) { $bad | Format-Table | Out-String | Write-Host; throw 'Dry run of an opt-in repair failed' }
           $j.Repairs | Format-Table Id, Status, Message -AutoSize | Out-String -Width 250 | Write-Host
+      - name: Check for missing updates, read-only
+        run: |
+          ./WindowsUpdateRepair.ps1 -Check -DryRun -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/check-dryrun"
+          $code = $LASTEXITCODE
+          $j = Get-Content "$env:RUNNER_TEMP/reports/check-dryrun/check-report.json" -Raw | ConvertFrom-Json
+          if (-not $j.DryRun) { throw 'Check report is not marked as a dry run' }
+          if (-not $j.PSObject.Properties['Updates']) { throw 'Check report has no Updates list' }
+          if ($j.PSObject.Properties['RunId']) { throw 'A read-only check ran repairs' }
+          Write-Host ("Missing: {0}  search error: {1}  exit code: {2}" -f @($j.Updates).Count, $j.ScanCode, $code)
+          @($j.Updates) | Format-Table Kb, Before, Why -AutoSize -Wrap | Out-String -Width 250 | Write-Host
+          # 1 means updates are missing or the search fails, which a runner image can legitimately have.
+          if ($code -gt 1) { exit $code }
+          exit 0
       - name: Defender update repair, for real
         run: |
           ./WindowsUpdateRepair.ps1 -Fix -Only DefenderUpdate -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/defender"
@@ -139,8 +152,17 @@ jobs:
           $reset = $j.Repairs | Where-Object Id -eq 'ResetComponents'
           if ($reset.Status -ne 'Done') { throw "ResetComponents: $($reset.Status) $($reset.Message)" }
           if (Test-Path -LiteralPath $marker) { throw 'SoftwareDistribution was not reset' }
+          $bitsBefore = (Get-Service BITS).Status
           ./WindowsUpdateRepair.ps1 -Undo -Yes
           if (-not (Test-Path -LiteralPath $marker)) { throw 'Undo did not restore SoftwareDistribution' }
+          # The services must still work after undo, not only the folders be back.
+          foreach ($n in 'BITS', 'wuauserv', 'CryptSvc') {
+            $svc = Get-Service $n
+            if ($svc.StartType -eq 'Disabled') { Write-Host ("{0} is disabled on this image; not starting it" -f $n); continue }
+            if ($svc.Status -ne 'Running') { Start-Service $n -ErrorAction Stop }
+            Write-Host ("{0}: {1}" -f $n, (Get-Service $n).Status)
+          }
+          Write-Host ("BITS was {0} before the undo" -f $bitsBefore)
           Write-Host 'Reset and undo round trip OK'
       - name: Log bundle for support
         run: |
@@ -198,6 +220,85 @@ jobs:
           Write-Host ("After undo: automatic={0} settings={1}" -f $after.Auto, $after.Settings)
           if ($after.Auto -ne $before.Auto -or $after.Settings -ne $before.Settings) { throw 'Undo did not restore the page file settings' }
           Write-Host 'Page file repair and undo round trip OK'
+      # Last, because it installs whatever the runner is missing. The Server 2022 and Arm64 images ship with the
+      # Windows Update service disabled, so this is the "updates are not installing" case end to end.
+      - name: Check, repair the causes and install the missing updates, then undo the repairs
+        timeout-minutes: 40
+        run: |
+          ./WindowsUpdateRepair.ps1 -Check -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/check"
+          $code = $LASTEXITCODE
+          $j = Get-Content "$env:RUNNER_TEMP/reports/check/check-report.json" -Raw | ConvertFrom-Json
+          Write-Host ("Search before: {0}  after: {1}  still missing: {2}  exit code: {3}" -f $j.ScanCode, $j.ScanCodeAfter, $j.StillMissing, $code)
+          @($j.Updates) | Format-Table Kb, Before, Outcome, Why -AutoSize -Wrap | Out-String -Width 250 | Write-Host
+          @($j.Installs) | Format-Table Title, Result, HResult, RebootRequired -AutoSize -Wrap | Out-String -Width 250 | Write-Host
+          if ($code -gt 1) { exit $code }
+          if ($j.DryRun) { throw 'Report is marked as a dry run' }
+          if ($j.ScanCodeAfter) { throw "Windows Update still cannot search after the check: $($j.ScanCodeAfter)" }
+          $failed = @($j.Repairs | Where-Object { $_ -and $_.Status -eq 'Failed' })
+          if ($failed) { $failed | Format-Table Id, Status, Message -AutoSize -Wrap | Out-String -Width 250 | Write-Host; throw 'A repair chosen by the check failed' }
+          $j.Repairs | Format-Table Id, Status, Message -AutoSize -Wrap | Out-String -Width 250 | Write-Host
+          if ($j.RunId) {
+            Import-Module ./src/WindowsUpdateRepair/WindowsUpdateRepair.psd1 -Force
+            $u = @(Undo-WindowsUpdateRepair -RunId $j.RunId -Force)
+            $u | Format-Table Type, RepairId, Status, Message -AutoSize -Wrap | Out-String -Width 250 | Write-Host
+            if (@($u | Where-Object Status -EQ 'Failed')) { throw 'Undo of the check repairs failed' }
+          }
+          exit 0
+      # A WSUS client whose server is gone: the normal search fails, -BypassWsus gets the updates from Microsoft and
+      # puts the WSUS settings back exactly, and a run that was killed mid-bypass is switched back by the next run.
+      - name: WSUS client with a dead server, bypassed for the check, then put back
+        timeout-minutes: 30
+        run: |
+          $wu = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+          $au = "$wu\AU"
+          $file = 'C:\ProgramData\WindowsUpdateRepair\wsus-bypass.json'
+          New-Item -Path $au -Force | Out-Null
+          $orig = @{ UseWUServer = (Get-ItemProperty $au).UseWUServer; DoNotConnect = (Get-ItemProperty $wu).DoNotConnectToWindowsUpdateInternetLocations }
+          function Get-Wsus { '{0}/{1}' -f (Get-ItemProperty $au).UseWUServer, (Get-ItemProperty $wu).DoNotConnectToWindowsUpdateInternetLocations }
+          Set-ItemProperty $wu -Name WUServer -Value 'http://wsus.invalid:8530'
+          Set-ItemProperty $wu -Name WUStatusServer -Value 'http://wsus.invalid:8530'
+          Set-ItemProperty $au -Name UseWUServer -Value 1 -Type DWord
+          Set-ItemProperty $wu -Name DoNotConnectToWindowsUpdateInternetLocations -Value 1 -Type DWord
+          Restart-Service wuauserv -Force -ErrorAction SilentlyContinue
+          try {
+            ./WindowsUpdateRepair.ps1 -Check -DryRun -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/wsus-dead"
+            $j = Get-Content "$env:RUNNER_TEMP/reports/wsus-dead/check-report.json" -Raw | ConvertFrom-Json
+            Write-Host ("Search through the dead WSUS server: {0}" -f $j.ScanCode)
+            if (-not $j.ScanCode) { throw 'The search should fail against a WSUS server that does not exist' }
+
+            ./WindowsUpdateRepair.ps1 -Check -BypassWsus -Yes -IgnorePendingReboot -NoRestorePoint -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/wsus-bypass"
+            $code = $LASTEXITCODE
+            $j = Get-Content "$env:RUNNER_TEMP/reports/wsus-bypass/check-report.json" -Raw | ConvertFrom-Json
+            Write-Host ("Bypassed: {0}  search before: {1}  after: {2}  still missing: {3}  exit code: {4}  WSUS now: {5}" -f $j.BypassWsus, $j.ScanCode, $j.ScanCodeAfter, $j.StillMissing, $code, (Get-Wsus))
+            @($j.Updates) | Format-Table Kb, Before, Outcome, Why -AutoSize -Wrap | Out-String -Width 250 | Write-Host
+            if ($code -gt 1) { exit $code }
+            if (-not $j.BypassWsus) { throw 'The report does not say WSUS was bypassed' }
+            if ($j.ScanCodeAfter) { throw "The search through Microsoft failed: $($j.ScanCodeAfter)" }
+            if ((Get-Wsus) -ne '1/1') { throw "The WSUS settings were not put back: $(Get-Wsus)" }
+            if (Test-Path $file) { throw 'The bypass file was left behind' }
+            if ($j.RunId) {
+              Import-Module ./src/WindowsUpdateRepair/WindowsUpdateRepair.psd1 -Force
+              $u = @(Undo-WindowsUpdateRepair -RunId $j.RunId -Force)
+              if (@($u | Where-Object Status -EQ 'Failed')) { $u | Format-Table | Out-String | Write-Host; throw 'Undo of the bypass check repairs failed' }
+            }
+
+            # A run killed while bypassed leaves WSUS off and the file behind; the diagnosis warns and the next run fixes it.
+            @{ Computer = $env:COMPUTERNAME; Server = 'http://wsus.invalid:8530'; Values = @(@{ Key = 'AU'; Name = 'UseWUServer'; Current = 1; Bypass = 0 }) } | ConvertTo-Json -Depth 4 | Set-Content $file
+            Set-ItemProperty $au -Name UseWUServer -Value 0 -Type DWord
+            ./WindowsUpdateRepair.ps1 -SkipNetwork -ReportPath "$env:RUNNER_TEMP/reports/wsus-killed"
+            $d = Get-ChildItem "$env:RUNNER_TEMP/reports/wsus-killed" -Filter 'diagnosis-*.json' | Select-Object -First 1 | Get-Content -Raw | ConvertFrom-Json
+            if (-not ($d.Findings | Where-Object Id -EQ 'POLICY-WSUS-BYPASSED')) { throw 'The diagnosis did not warn about the interrupted bypass' }
+            try { ./WindowsUpdateRepair.ps1 -Install -KB KB0000001 -Yes } catch { Write-Host ("Install (expected to find nothing): {0}" -f $_.Exception.Message) }
+            if ((Get-Wsus) -ne '1/1' -or (Test-Path $file)) { throw "The next run did not switch WSUS back: $(Get-Wsus), file left: $(Test-Path $file)" }
+            Write-Host 'WSUS bypass, restore and recovery after a killed run OK'
+          } finally {
+            Remove-ItemProperty $wu -Name WUServer, WUStatusServer -ErrorAction SilentlyContinue
+            if ($null -eq $orig.UseWUServer) { Remove-ItemProperty $au -Name UseWUServer -ErrorAction SilentlyContinue } else { Set-ItemProperty $au -Name UseWUServer -Value $orig.UseWUServer -Type DWord }
+            if ($null -eq $orig.DoNotConnect) { Remove-ItemProperty $wu -Name DoNotConnectToWindowsUpdateInternetLocations -ErrorAction SilentlyContinue } else { Set-ItemProperty $wu -Name DoNotConnectToWindowsUpdateInternetLocations -Value $orig.DoNotConnect -Type DWord }
+            Remove-Item $file -ErrorAction SilentlyContinue
+            Restart-Service wuauserv -Force -ErrorAction SilentlyContinue
+          }
+          exit 0
       - name: Collect run folders
         if: always()
         run: |
